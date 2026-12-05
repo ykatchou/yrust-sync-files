@@ -173,12 +173,23 @@ pub fn beside(p: &Path, content: &[u8]) -> PathBuf {
 /// FNV-1a 64, low 32 bits in hex: every implementation (Rust, Dart…) names a
 /// kept copy alike. `short_hash(b"a") == "8601ec8c"`.
 pub fn short_hash(bytes: &[u8]) -> String {
+    format!("{:08x}", fnv64(bytes) & 0xffff_ffff)
+}
+
+/// FNV-1a 64 in hex (16 chars): what a pack's manifest records of each file
+/// it covers. `hash64(b"a") == "af63dc4c8601ec8c"`.
+pub fn hash64(bytes: &[u8]) -> String {
+    format!("{:016x}", fnv64(bytes))
+}
+
+/// FNV-1a 64.
+pub fn fnv64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bytes {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    format!("{:08x}", h & 0xffff_ffff)
+    h
 }
 
 /// A relative path as `/`-separated text (`journal/<device>/<file>`).

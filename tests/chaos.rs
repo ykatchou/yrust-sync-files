@@ -350,7 +350,14 @@ fn cloud_run(seed: u64) {
                 let (d, list) = &mut devs[i];
                 let own = Own::new(&d.name, &d.data, "journal.lock");
                 // Errors are expected here: the faults below.
-                let _ = sync_remote(&d.data, Some(&own), &mut cloud, list, push);
+                let _ = sync_remote(
+                    &d.data,
+                    Some(&own),
+                    &mut cloud,
+                    list,
+                    push,
+                    &safe_of(&d.data),
+                );
             }
             70..75 => cloud.faults.offline ^= true,
             75..80 => cloud.faults.fail_writes += 1 + rng.below(3),
@@ -398,7 +405,7 @@ fn cloud_run(seed: u64) {
     cloud.changes_fail = false;
     for _ in 0..2 {
         for (d, list) in &mut devs {
-            sync_remote(&d.data, None, &mut cloud, list, true)
+            sync_remote(&d.data, None, &mut cloud, list, true, &safe_of(&d.data))
                 .unwrap_or_else(|e| panic!("seed {seed}: healthy sync failed: {e}"));
         }
     }
@@ -415,7 +422,7 @@ fn cloud_run(seed: u64) {
     let reads = cloud.reads;
     for (d, list) in &mut devs {
         assert!(
-            !sync_remote(&d.data, None, &mut cloud, list, true)
+            !sync_remote(&d.data, None, &mut cloud, list, true, &safe_of(&d.data))
                 .unwrap()
                 .changed(),
             "seed {seed}: still moving"

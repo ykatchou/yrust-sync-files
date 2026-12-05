@@ -20,8 +20,17 @@ in all three repositories (`just spec-sync`, `just spec-check`).
 
 ## Guarantees
 
-- **Nothing is ever deleted.** A sync only copies; a file lost on one side
-  comes back from any other copy.
+- **No sync, however bad, can lose an event.** A sync copies; a file lost
+  on one side comes back from any other copy. The only removal is of a file
+  a **pack** holds byte for byte, once that pack is verified (whole, every
+  file it lists found in it by hash) on *both* sides — and after the file is
+  kept, checked, in the device's **attic**, from where `Safe::restore` puts
+  everything back.
+- **Everything is traced**: each file a sync pulled, pushed, kept twice or
+  removed, each pack written, each damaged pack met, each sync error — with
+  its length and hash — in the device's `sync-trace.jsonl`.
+- **Loading stays fast**: older files go into packs (the number of files
+  stops growing), and a local read cache spares opening each one.
 - **Nothing shrinks.** A copy is replaced only by a longer one that starts
   with it. A sync app's partial download is completed later; a shorter copy
   in the shared folder that changed less than 30 s ago is left alone, because
@@ -70,6 +79,8 @@ let status = mirror.status();  // last sync, last error, counts, diverged files
   without a status, which makes it cheap enough before a write in a GUI.
 - `try_sync()` skips when another process of this device is already syncing.
 - `compare()` counts the differences without copying.
+- The attic and the trace go into the state folder (`safe(Safe::new(dir))`
+  to put them elsewhere); `via("…")` names this sync in the trace.
 
 To set the folder: `usable_folder` checks a typed path (it must be absolute,
 must not overlap the app's own folders, and its parent must exist);
@@ -80,21 +91,33 @@ dialog.
 ### Through another store
 
 Implement `Shared` (`describe`, `reachable`, `files`, `read`, `write`,
-`exists`, `fresh`) and pass it to `Mirror::with_shared(Arc::new(store), data)`.
+`exists`, `fresh`, and `remove` to let covered files go — without it they
+stay) and pass it to `Mirror::with_shared(Arc::new(store), data)`.
 
 ### Through a cloud API
 
 Implement `Remote` (`start_token`, `list_all`, `changes`, `read`, `create`;
-never update nor delete). Keep a `RemoteList` in the app's state file
-(`#[serde(flatten)]`), then call
-`sync_remote(data, Some(&own), &mut remote, &mut list, push)`. A sync with
-nothing new costs one request and reads nothing.
+never update; `can_delete` + `delete` optional). Keep a `RemoteList` in the
+app's state file (`#[serde(flatten)]`), then call
+`sync_remote(data, Some(&own), &mut remote, &mut list, push, &safe)`. A sync
+with nothing new costs one request and reads nothing.
 
-### The app's side
+### The journal
 
-The app writes its own journal files: one new file per write, in
-`journal/<device>/`, with `write_atomic`, under its journal lock (`DirLock`).
-The crate copies the files; it never parses them.
+```rust
+use sync_files::{Journal, Policy, Safe};
+
+let journal = Journal::new("/Users/me/.app", local).cache(format!("{local}/journal.cache"));
+// One batch: the first seq and the time are given; the app serializes its events.
+journal.append("mac-x1y2", events.len(), |first_seq, ts| Ok((lines(first_seq, ts), ())))?;
+let read = journal.read(|e: &MyEvent| e.id.as_str()); // first of each id, issues reported
+let changed = journal.signature();                    // cheap: re-read when it changes
+journal.pack("mac-x1y2", &Policy::default())?;        // after a sync: older files into a pack
+Safe::new(local).restore("/Users/me/.app".as_ref())?; // put the attic back, if ever needed
+```
+
+The crate only needs each event's `id` (and `device`/`seq` for files not
+named by the crate); what an event means stays the app's.
 
 ## Develop
 

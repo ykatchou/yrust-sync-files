@@ -11,7 +11,7 @@ build:
 test *ARGS:
     cargo test {{ARGS}}
 
-# One test file: just t remote (files, lock, folder, error, mirror, remote, chaos)
+# One test file: just t remote (files, lock, folder, error, mirror, remote, journal, pack, chaos)
 t FILE *ARGS:
     cargo test --test {{FILE}} {{ARGS}}
 

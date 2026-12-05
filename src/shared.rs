@@ -23,6 +23,15 @@ pub trait Shared: Send + Sync {
     fn exists(&self, rel: &Path) -> bool;
     /// Changed in the last 30 s: maybe still being written by the sync app.
     fn fresh(&self, rel: &Path) -> bool;
+    /// Remove a file a complete pack on this side covers (§18), the only
+    /// removal a sync ever makes. A store that cannot keeps it (harmless:
+    /// one more file to list).
+    fn remove(&self, rel: &Path) -> Result<()> {
+        Err(Error::Other(format!(
+            "{}: cannot remove here",
+            rel.display()
+        )))
+    }
 }
 
 /// A shared folder of the file system.
@@ -54,5 +63,9 @@ impl Shared for FsShared {
     }
     fn fresh(&self, rel: &Path) -> bool {
         files::fresh(&self.0.join(rel))
+    }
+    fn remove(&self, rel: &Path) -> Result<()> {
+        std::fs::remove_file(self.0.join(rel))
+            .map_err(|e| Error::Other(format!("{}: {e}", rel.display())))
     }
 }

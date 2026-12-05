@@ -11,7 +11,7 @@ use sync_files::files::rel_text;
 use sync_files::{Change, Error, Own, Remote, RemoteList, beside, safe_rel, sync_remote};
 
 fn sync(data: &Path, cloud: &mut FakeCloud, list: &mut RemoteList) -> sync_files::Report {
-    sync_remote(data, None, cloud, list, true).unwrap()
+    sync_remote(data, None, cloud, list, true, &safe_of(data)).unwrap()
 }
 
 fn local_rels(data: &Path) -> BTreeSet<String> {
@@ -287,7 +287,15 @@ fn pulling_only_uploads_nothing() {
     let mut cloud = FakeCloud::default();
     write_event(&a, "mac", 1, "{}");
     cloud.create("journal/phone/x.jsonl", b"{}\n").unwrap();
-    let r = sync_remote(&a, None, &mut cloud, &mut RemoteList::default(), false).unwrap();
+    let r = sync_remote(
+        &a,
+        None,
+        &mut cloud,
+        &mut RemoteList::default(),
+        false,
+        &safe_of(&a),
+    )
+    .unwrap();
     assert_eq!((r.pulled.len(), r.pushed.len()), (1, 0));
     assert_eq!(cloud.files.len(), 1);
 }
@@ -300,13 +308,29 @@ fn own_files_are_brought_in_under_the_journal_lock() {
     let own = Own::new("mac", &lock_dir, "journal.lock");
     let mut cloud = FakeCloud::default();
     cloud.create("journal/phone/x.jsonl", b"{}\n").unwrap();
-    sync_remote(&a, Some(&own), &mut cloud, &mut RemoteList::default(), true).unwrap();
+    sync_remote(
+        &a,
+        Some(&own),
+        &mut cloud,
+        &mut RemoteList::default(),
+        true,
+        &safe_of(&a),
+    )
+    .unwrap();
     assert!(
         !lock_dir.join("journal.lock").exists(),
         "another device's file: no lock"
     );
     cloud.create("journal/mac/x.jsonl", b"{}\n").unwrap();
-    sync_remote(&a, Some(&own), &mut cloud, &mut RemoteList::default(), true).unwrap();
+    sync_remote(
+        &a,
+        Some(&own),
+        &mut cloud,
+        &mut RemoteList::default(),
+        true,
+        &safe_of(&a),
+    )
+    .unwrap();
     assert!(lock_dir.join("journal.lock").exists());
 }
 
@@ -334,7 +358,7 @@ fn an_offline_cloud_is_an_error_without_harm() {
     cloud.faults.offline = true;
     let mut la = RemoteList::default();
     assert_eq!(
-        sync_remote(&a, None, &mut cloud, &mut la, true).unwrap_err(),
+        sync_remote(&a, None, &mut cloud, &mut la, true, &safe_of(&a)).unwrap_err(),
         Error::Other("offline".into())
     );
     assert_eq!(names(&a).len(), 1);
@@ -351,7 +375,7 @@ fn a_failed_upload_is_retried_without_duplicates() {
         write_event(&a, "mac", seq, "{}");
     }
     cloud.faults.fail_writes = 1;
-    assert!(sync_remote(&a, None, &mut cloud, &mut la, true).is_err());
+    assert!(sync_remote(&a, None, &mut cloud, &mut la, true, &safe_of(&a)).is_err());
     assert_eq!(sync(&a, &mut cloud, &mut la).pushed.len(), 3);
     assert_eq!(cloud.files.len(), 3);
     assert_eq!(cloud.rels(), local_rels(&a));
@@ -366,7 +390,15 @@ fn a_short_upload_is_an_error() {
         short_upload: true,
         ..Default::default()
     };
-    let e = sync_remote(&a, None, &mut cloud, &mut RemoteList::default(), true).unwrap_err();
+    let e = sync_remote(
+        &a,
+        None,
+        &mut cloud,
+        &mut RemoteList::default(),
+        true,
+        &safe_of(&a),
+    )
+    .unwrap_err();
     assert_eq!(e, Error::ShortUpload(rel_text(&rel_of("mac-aaaa", 1))));
 }
 

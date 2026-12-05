@@ -22,6 +22,11 @@ pub fn tmp(tag: &str) -> PathBuf {
     d
 }
 
+/// The attic and trace of the device whose data folder is `data` (beside it).
+pub fn safe_of(data: &Path) -> sync_files::Safe {
+    sync_files::Safe::new(data.with_extension("local"))
+}
+
 /// A shared folder that exists.
 pub fn drive(root: &Path) -> PathBuf {
     let d = root.join("drive");
@@ -228,6 +233,13 @@ impl Shared for Mem {
     fn fresh(&self, _: &Path) -> bool {
         self.faults().fresh
     }
+    fn remove(&self, rel: &Path) -> sync_files::Result<()> {
+        if self.faults().offline {
+            return Err("offline".into());
+        }
+        self.files.lock().unwrap().remove(rel);
+        Ok(())
+    }
 }
 
 /// An in-memory cloud: an append-only list of files, with faults.
@@ -243,6 +255,8 @@ pub struct FakeCloud {
     pub changes_fail: bool,
     /// Reported size off by one on upload.
     pub short_upload: bool,
+    /// Files can be deleted (§18).
+    pub deletable: bool,
 }
 
 impl FakeCloud {
@@ -265,6 +279,16 @@ impl FakeCloud {
 }
 
 impl Remote for FakeCloud {
+    fn can_delete(&self) -> bool {
+        self.deletable
+    }
+    fn delete(&mut self, id: &str) -> sync_files::Result<()> {
+        if self.faults.offline {
+            return Err("offline".into());
+        }
+        self.gone.push(id.to_string());
+        Ok(())
+    }
     fn start_token(&mut self) -> sync_files::Result<String> {
         if self.faults.offline {
             return Err("offline".into());

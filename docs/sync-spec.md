@@ -11,10 +11,13 @@ This file is the same in every app that follows it (and in the
 `journal-format.md`.
 
 The Rust implementation is the **`yrust-sync-files`** crate (library
-`sync_files`), used by both apps: `Mirror` + `Shared` / `FsShared` (§6–§9,
-§10's document tree through `Shared`), `folder` (§10), `files` and `DirLock`
-(§3, §8), `remote` (§17, the provider being the app's `Remote`). Each app
-keeps only its side: where its folders are, its texts, what follows a sync.
+`sync_files`), used by both apps: `Journal` (§3, §5: writing batches,
+`last_seq`, the tolerant reader, the signature; packs §18; the cache §19),
+`Mirror` + `Shared` / `FsShared` (§6–§9, §10's document tree through
+`Shared`), `folder` (§10), `files` and `DirLock` (§3, §8), `remote` (§17, the
+provider being the app's `Remote`), `Safe` (§20: the attic and the trace).
+Each app keeps only its side: what its events mean, where its folders are,
+its texts, what follows a sync.
 
 | App | Sections | Code |
 |---|---|---|
@@ -37,9 +40,17 @@ The words MUST, MUST NOT, SHOULD and MAY are used in their RFC 2119 sense.
 | **Redundant** | Every device and the shared folder hold *everything*; any one of them can rebuild or repair the others. |
 | **Dumb transport** | The shared folder only needs to copy files. No locks, no atomic multi-file operations, no server. |
 | **Visible** | A failing sync is shown to the user, never silent, never blocking. |
+| **Traceable** | Every file a sync copies, keeps twice or removes is written down on the device, with its length and hash (§20). |
+| **Scalable** | Loading and syncing do not grow with the number of writes ever made (§18 packs, §19 cache). |
 
 Non-goals: real-time sharing (seconds to minutes are fine), deleting data,
 sharing per-device state (settings, tokens, locks).
+
+**No bad sync can lose everything.** The only removal there is (§18) is of a
+file whose exact bytes a pack holds, once that pack is verified — whole, and
+every file it lists found in it byte for byte — on *both* sides, and after
+the file is kept, checked, in the device's attic (§20). So an event that ever
+reached a device stays on it, in a file, a verified pack or the attic.
 
 ## 2. What the sync app may do (threat model)
 
@@ -158,9 +169,14 @@ Notes:
 - A kept copy's name parses as no batch name; readers and `last_seq` handle it
   like any other file (read, deduplicated by event id).
 
+5. Then, with packs (§18): remove, on each side, the files a pack verified on
+   both sides covers — after keeping each one in the attic (§20). Files a
+   verified pack covers are not copied in step 3 (the pack carries them).
+
 ### Invariants (MUST hold after any sync, whatever happened before)
 
-1. No file is deleted, on either side.
+1. No file is deleted, on either side — except a file a pack verified on both
+   sides holds byte for byte, kept in the attic first (§18, §20).
 2. No file's content is replaced by content that does not start with it.
 3. Every event readable on either side before the sync is readable on both after it (with `push`).
 4. Running the sync twice in a row makes the second run change nothing (except waiting files).
@@ -340,8 +356,9 @@ A `check` command reports, without changing anything:
 
 ## 14. Limits
 
-- Nothing is ever deleted: the journal only grows (small JSON lines; fine for
-  years of personal data). Compaction would need a new, explicit design.
+- The journal only grows (small JSON lines; fine for years of personal
+  data); packs (§18) keep the number of files down, not the bytes. The attic
+  (§20) grows with every file filed away (it is only text, and local).
 - Sharing is as fast as the slowest sync app in the chain (seconds to minutes).
 - A device id MUST stay unique: copying the local folder (settings) to another
   device would make two writers share a folder and a `seq` sequence.
@@ -389,8 +406,11 @@ offers:
 | `read(id)` → bytes | `GET files/{id}?alt=media` |
 | `create(rel, bytes)` → `{id, rel, size}` | multipart `POST upload/drive/v3/files`, parent `appDataFolder`, name = `rel` |
 
-There is no update and no delete: a remote file, once created, is
-**immutable**, and is known by its id. The relative path (`journal/<device>/<file>.jsonl`)
+There is no update: a remote file, once created, is **immutable**, and is
+known by its id. The only delete (optional: `can_delete`, `DELETE files/{id}`)
+is of a file a pack verified on both sides holds (§18), read, checked and
+kept in the attic first (§20); a remote pack is read once to be verified
+(`verified` in the state). The relative path (`journal/<device>/<file>.jsonl`)
 is the file's *name*; the store may hold several files with one name (two
 devices uploading at once).
 
@@ -476,6 +496,107 @@ Setup of the project and clients: [google-setup.md](google-setup.md).
 5. The remote unreachable: the sync fails, the local journal is untouched.
 6. The state survives a save / load round trip.
 7. An empty remote file under one of our names: ours is uploaded beside it, and another device gets the content.
+
+## 18. Packs: fewer files
+
+One file per write keeps devices from ever writing the same file — but every
+load, signature and sync listing then costs one file more per write, forever
+(opening a file costs far more than parsing it). A device therefore gathers
+its own older files into **packs**.
+
+### Format
+
+`journal/<device>/pack-<last seq:06>-<hash8>.jsonl` — `<hash8>` as a kept
+copy's (§6) of the body. First line, the **manifest**:
+
+```json
+{"pack":1,"device":"mac-a1b2","last_seq":120,"len":48213,"files":[["journal/mac-a1b2/20261204T120000123Z-000001.jsonl",213,"af63dc4c8601ec8c",0],…]}
+```
+
+then the **body**, `len` bytes: the files it holds, whole, one after the
+other; entry `[rel, len, hash, offset]` says that `rel` is
+`body[offset .. offset+len]` and that the **FNV-1a 64** of those bytes
+(16 lowercase hex digits, `"a"` → `af63dc4c8601ec8c`) is `hash`. A reader
+reads the body like any journal file (the manifest line is not an event).
+`last_seq` reads it from the name.
+
+A pack is **verified** when its length is the manifest line + `len` and
+every entry's slice has the entry's hash. A pack that is not verified covers
+nothing: it is copied like any file, and nothing is ever removed on its word.
+
+### Making one (the device's own files only, under its journal lock)
+
+- when at least `min_files` (64) of its own plain files are older than
+  `min_age` (1 h: they have travelled), all of them — whole lines only — go
+  into one new pack;
+- when it has `merge_at` (8) packs, they go into one: the new manifest keeps
+  every entry of theirs, offsets moved;
+- the pack is verified as built, written (§8), read back and compared;
+- **nothing is removed then**: its files stay until a sync finds the pack
+  verified on both sides.
+
+### Covered files
+
+A plain file is **covered** when a verified pack lists its path and length
+(and, before any removal, its hash). A pack is covered (superseded) when
+another verified pack lists every file it lists — the larger, or, both
+listing the same, the one with the greater name, so two packs never cover
+each other.
+
+- A sync (§6, §17) does not copy a covered file: the pack carries it.
+- A sync removes a covered file from a side only when **all** of these hold:
+  the covering pack is present and verified **on both sides** of this sync;
+  the file's bytes on that side have the entry's length and hash; the file is
+  kept in the attic first (§20); the removal is traced. Its own folder's
+  files are removed under the journal lock.
+- A shared store that cannot remove (or a cloud API without delete) keeps its
+  covered files: harmless, they are not copied back.
+- A device not yet updated copies covered files back: harmless, the next
+  updated device files them away again (into its attic).
+
+### Tests
+
+1. A pack holds its files byte for byte and removes nothing; the same files give the same pack.
+2. Merged packs list every file at its new offset; `last_seq` follows on.
+3. A damaged, cut or extended pack is not verified and covers nothing.
+4. Files go once the pack is verified on both sides, each in the attic; another device files its copies away; a new device gets the pack only; one more round does nothing.
+5. A pack on one side only (a pull) removes nothing.
+6. A damaged copy of the pack on the shared side removes nothing anywhere; it is reported once.
+7. A store that cannot remove keeps its files; they are not copied back.
+8. Random writes, syncs, packs, damaged and deleted shared files: no device ever stops reading an event it could read.
+9. Through a cloud API: the pack travels, covered files are not downloaded, remote ones deleted only when the provider can.
+
+## 19. The read cache
+
+A device MAY keep, in its local folder (never shared), a cache of the
+journal's bytes: `yrust-sync-files cache 1\n`, then per file
+`F <length> <path>\n<bytes>\n`. A load lists the journal files (names and
+lengths only), takes from the cache each file whose path and length match,
+reads the others, then appends them to the cache — or rewrites it when it
+holds files gone or changed. The cache is only a copy: unreadable or torn, it
+is ignored and rewritten; written with a try-lock (`<cache>.lock`), a busy
+cache is left for the next load.
+
+## 20. The safe: attic and trace
+
+In the device's local folder (never shared):
+
+- **`attic/<rel>`**: every journal file a sync removes (§18) — from this
+  side or from the shared one — written whole and read back *before* the
+  removal; another content under a name already kept goes beside it
+  (`~hash`). Nothing is ever taken out of it. **Restore** copies its files
+  back into the data folder where missing (nothing replaced): the journal
+  reads each event once, and the next sync files the covered ones away again.
+- **`sync-trace.jsonl`**: one JSON line per file a sync pulled, pushed, kept
+  twice (`kept`), removed (`removed`, `removed_there`, with length, hash and
+  the covering pack), per pack written (`packed`, then `covered` per file),
+  per pack found not verified (`unverified`, once), per sync error (`error`,
+  when it changes): `{"ts","via","action","file","len","hash","note"}`, `via`
+  = `folder`, `cloud`, `pack`, `restore`. Past 2 MiB it is renamed with its
+  date (`sync-trace-<time>.jsonl`) and a new one starts; none is deleted.
+
+An app SHOULD let the user see the trace and restore the attic (a command, a
+check).
 
 ## Appendix: the other variant (mutable snapshot)
 
