@@ -125,25 +125,29 @@ pub fn write_atomic_in(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    {
+    // The length is checked on the temporary file, before it takes the name:
+    // after the rename, another writer of the same name may already have
+    // replaced it (two processes, a sync app).
+    let written = (|| {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
+        let len = f.metadata()?.len();
+        if len != bytes.len() as u64 {
+            return Err(std::io::Error::other(format!(
+                "{}: {len} bytes written of {}",
+                path.display(),
+                bytes.len()
+            )));
+        }
+        fs::rename(&tmp, path)
+    })();
+    if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();
-    }
-    let len = fs::metadata(path)?.len();
-    if len != bytes.len() as u64 {
-        return Err(std::io::Error::other(format!(
-            "{}: {len} bytes written of {}",
-            path.display(),
-            bytes.len()
-        )));
     }
     Ok(())
 }

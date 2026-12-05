@@ -104,14 +104,19 @@ impl RemoteList {
     }
 }
 
-/// A remote path accepted here: `journal/…/<name>.jsonl`, plain components
-/// only, no hidden file.
+/// A remote path accepted here: `journal/…/<name>.jsonl`, plain `/`-separated
+/// parts only (no empty part, no `.` nor `..`), no hidden file.
 pub fn safe_rel(rel: &str) -> Option<PathBuf> {
+    let parts: Vec<&str> = rel.split('/').collect();
     let p = PathBuf::from(rel);
-    let ok = rel.starts_with("journal/")
+    let ok = parts.len() >= 2
+        && parts[0] == files::JOURNAL_DIR
         && rel.ends_with(".jsonl")
-        && p.components().all(|c| matches!(c, Component::Normal(_)))
-        && !p.file_name()?.to_string_lossy().starts_with('.');
+        && parts
+            .iter()
+            .all(|s| !s.is_empty() && *s != "." && *s != "..")
+        && !parts.last()?.starts_with('.')
+        && p.components().all(|c| matches!(c, Component::Normal(_)));
     ok.then_some(p)
 }
 
@@ -185,8 +190,7 @@ pub fn sync_remote(
                     };
                     if push && ours_up {
                         let up = rel_text(beside(&rel, &mine).as_path());
-                        if !by_rel.contains_key(&up) && !list.files.values().any(|(r, _)| r == &up)
-                        {
+                        if !list.files.values().any(|(r, s)| r == &up && *s > 0) {
                             // The same name here too: both sides end with the same files.
                             let kept = beside(&path, &mine);
                             if !kept.exists() {
@@ -209,7 +213,14 @@ pub fn sync_remote(
         }
     }
     if push {
-        let names: BTreeSet<String> = list.files.values().map(|(r, _)| r.clone()).collect();
+        // An empty remote file (an upload that failed half-way) does not
+        // count: ours goes up beside it.
+        let names: BTreeSet<String> = list
+            .files
+            .values()
+            .filter(|(_, size)| *size > 0)
+            .map(|(r, _)| r.clone())
+            .collect();
         for rel in here.keys() {
             let name = rel_text(rel);
             if names.contains(&name) {

@@ -199,9 +199,12 @@ Every file written by an append or a sync MUST be written as:
    ending in `.jsonl`, **unique per write** (pid + random): two threads or
    processes may copy the same file at once;
 3. flush / fsync the file;
-4. rename over the final name;
-5. fsync the folder (where the OS allows);
-6. check the final file's length equals what was written, else fail.
+4. check the temporary file's length equals what was written, else remove it
+   and fail — before the rename: after it, another writer of the same name
+   (a thread, another device through the sync app) may already have replaced
+   the final file;
+5. rename over the final name;
+6. fsync the folder (where the OS allows).
 
 The rule of step 1 is for the shared side. The device's own data folder is
 its own: a sync MAY create it when missing (a new device that has written
@@ -355,6 +358,7 @@ A new client (another platform, another app reusing this) needs:
 7. Reinstall with the same device id: the next write gets the next `seq` (also in the GUI's own-folder-only pull).
 8. Folder setting: relative path, inside the data folder (through a symlinked temp dir), missing parent — all refused; a valid one syncs at once.
 9. Hash test vector shared with the other implementations.
+10. Random scenarios (seeded, reproducible): devices write and sync while the shared side misbehaves (copies cut short, files deleted, folder gone, writes refused); at every step no copy anywhere is anything but a prefix of what its writer wrote, and no local file shrinks or vanishes; once healthy, a few syncs converge everywhere.
 
 ## 17. Transport through a cloud API (no sync app)
 
@@ -399,8 +403,9 @@ plus the status fields of §9 and the account e-mail.
    `start_token()` **first**, then `list_all()`, replace `files`, keep only
    known ids in `settled`.
 2. For each remote file `(id, rel, size)`, grouped by `rel` — ignoring a `rel`
-   that is not `journal/…/<name>.jsonl` with plain components and no hidden
-   name (a remote store must not write elsewhere), and empty files:
+   that is not `journal/…/<name>.jsonl` with plain `/`-separated parts (none
+   empty, `.` or `..`) and no hidden name (a remote store must not write
+   elsewhere), and empty files:
 
 | Local `rel` | Action |
 |---|---|
@@ -411,9 +416,10 @@ plus the status fields of §9 and the account e-mail.
 | ours extends the remote one | upload ours as `<stem>~<hash>.jsonl` (also written here) |
 | contents diverge | write theirs here as `<stem>~<hash>.jsonl`; upload ours as `<stem>~<hash>.jsonl` (also written here) (**diverged**) |
 
-   then add `id` to `settled`. Uploads happen only if no remote file already has that name.
-3. **Push**: every local file whose name no remote file has is uploaded
-   (`create`), whatever device wrote it; the size the store answers MUST equal
+   then add `id` to `settled`. Uploads happen only if no non-empty remote file already has that name.
+3. **Push**: every local file whose name no non-empty remote file has is uploaded
+   (`create`), whatever device wrote it — an empty remote file, an upload that
+   failed half-way, stands for nothing; the size the store answers MUST equal
    the bytes sent, else the sync fails (the next one compares and repairs).
 4. Save the state (also after a failure: the list stays useful).
 
@@ -455,6 +461,7 @@ Setup of the project and clients: [google-setup.md](google-setup.md).
 4. A longer remote copy replaces ours; unsafe remote names are ignored.
 5. The remote unreachable: the sync fails, the local journal is untouched.
 6. The state survives a save / load round trip.
+7. An empty remote file under one of our names: ours is uploaded beside it, and another device gets the content.
 
 ## Appendix: the other variant (mutable snapshot)
 
