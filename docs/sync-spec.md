@@ -1,0 +1,473 @@
+# Folder sync spec: sharing an append-only journal through a synced folder
+
+A reusable specification for sharing an app's data between devices (desktop,
+CLI, phone…) **without a server**: through a folder that a third-party sync app
+keeps up to date (Google Drive, Dropbox, iCloud Drive, OneDrive, Syncthing, or
+Autosync / FolderSync on Android — §1–16), or directly through the API of the
+user's own cloud storage, with nothing to install or set (§17).
+
+This file is the same in every app that follows it (and in the
+`yrust-sync-files` crate); what each app writes in the journal is its own
+`journal-format.md`.
+
+The Rust implementation is the **`yrust-sync-files`** crate (library
+`sync_files`), used by both apps: `Mirror` + `Shared` / `FsShared` (§6–§9,
+§10's document tree through `Shared`), `folder` (§10), `files` and `DirLock`
+(§3, §8), `remote` (§17, the provider being the app's `Remote`). Each app
+keeps only its side: where its folders are, its texts, what follows a sync.
+
+| App | Sections | Code |
+|---|---|---|
+| yvino (wine cellar) | §1–17 (§10's document tree on Android) | Rust: `src/mirror.rs`, `src/cloud.rs` (over the crate), `src/google.rs` (the Google Drive `Remote`); Dart (port): `mobile/lib/core/mirror.dart` (`Shared`, `FsShared`), `mobile/lib/app/tree.dart` + `MainActivity.kt` (document tree), `mobile/lib/core/remote.dart`, `mobile/lib/app/google_drive.dart` |
+| ykanban (kanban board) | §1–16 (§10's document tree on Android) | Rust: `core/src/mirror.rs` (over the crate), `core/src/journal.rs`; `mobile/src-tauri/src/tree.rs` + `StoragePlugin.kt` (document tree, a `Shared`) |
+
+The data format each app carries is in its [journal-format.md](journal-format.md).
+
+The words MUST, MUST NOT, SHOULD and MAY are used in their RFC 2119 sense.
+
+---
+
+## 1. Goals
+
+| Goal | Meaning |
+|---|---|
+| **No loss** | No accepted change is ever lost, whatever the sync app does. |
+| **No conflict** | Two devices never have to merge the same file; no user arbitration ever. |
+| **Offline first** | Every device reads and writes with no network and no shared folder. |
+| **Redundant** | Every device and the shared folder hold *everything*; any one of them can rebuild or repair the others. |
+| **Dumb transport** | The shared folder only needs to copy files. No locks, no atomic multi-file operations, no server. |
+| **Visible** | A failing sync is shown to the user, never silent, never blocking. |
+
+Non-goals: real-time sharing (seconds to minutes are fine), deleting data,
+sharing per-device state (settings, tokens, locks).
+
+## 2. What the sync app may do (threat model)
+
+The design assumes the sync app — or the user, or the OS — can, at any time:
+
+1. deliver files late, in any order, or not at all for a while;
+2. expose a file **while it is being written** (partial content, sometimes ending mid-line);
+3. create **conflict copies** next to a file (`name (1).ext`, `name [Conflict].ext`);
+4. **delete** files or whole folders (a mistaken delete, a deletion propagated from another device);
+5. put back an **older version** of a file (restore, revision rollback);
+6. **truncate** a file or replace it with other content;
+7. be **stopped / unmounted**: the folder is missing, or empty;
+8. sync temporary files before they are renamed.
+
+It never needs to: lock, rename atomically across devices, or preserve
+modification times.
+
+## 3. Prerequisite: an append-only journal of immutable files
+
+The sync is only this simple because the data is shaped for it. A client MUST
+store its data as follows (full contract: [journal-format.md](journal-format.md)):
+
+- **The state is the replay of events.** Nothing is ever stored as a mutable
+  snapshot; an undo is a new event.
+- **One new file per write, never modified afterwards**, in the writing
+  device's own folder: `journal/<device>/<UTC time>-<last seq>.jsonl`.
+  Two devices never write the same path, so a file name has exactly one author.
+- **Unique ids.** Each event has a random id (`e-` + 12 chars); each device a
+  random id chosen once (`<host>-<4 chars>`), never reused by another device.
+- **Per-device sequence.** Each event carries `seq` (1, 2, 3… per device, no
+  gaps): gaps reveal lost files.
+- **Tolerant reader.** A reader reads every `*.jsonl` under `journal/` (any
+  name, any depth, conflict copies included), keeps the first event of each
+  id, skips lines it cannot parse (reporting them), ignores an unterminated
+  last line (a write in progress), and ignores unknown ops and keys.
+- **Order-independent replay.** Replay sorts events by `(ts, device, seq)`
+  and applies creations first, so a late file or a skewed clock cannot lose
+  an edit. Quantities are sums of deltas, so concurrent moves add up.
+
+Consequence: **the sync is a union of sets of files.** Copying any file to
+any place, any number of times, in any order, never changes the meaning of
+the data — at worst it adds duplicates, which the reader drops.
+
+## 4. Places
+
+Each device has three places. They MUST be distinct and MUST NOT contain one another. (An app MAY keep its
+local state in its data folder, next to `journal/`, when nothing but
+`journal/**` is ever copied to or from the shared folder — ykanban does.)
+
+| Place | Content | Shared | Example |
+|---|---|---|---|
+| **Data folder** (main copy) | `journal/**` — every device's files | no | `~/.yvino`; `<app support>/data` on Android |
+| **Local folder** | settings (`config.json`: device id, user, `sync_folder`…), API token, locks, sync status, backup | never | `~/Library/Application Support/yvino`; app support dir |
+| **Shared folder** | `journal/**` — a replica | yes | `…/Google Drive/My Drive/yvino` |
+
+Rules:
+
+- The data folder MUST NOT itself live in a synced folder (a client SHOULD warn when it does).
+- Nothing per device (locks, git repositories, settings, tokens) goes in the shared folder: sync apps break locks and git repositories.
+- The shared folder is optional: without it, the device works alone.
+
+## 5. Writing a change
+
+1. **Pull** (§6 with `push = false`), best effort: brings this device's own
+   files from an earlier install back, so `seq` continues instead of restarting.
+2. **Append** to the data folder, under this device's journal lock: next `seq`
+   = highest `seq` in this device's file names + 1; one new file, written
+   whole (§8). **Only this step can fail the change.**
+3. **Sync** (§6), best effort.
+4. **Back up** (§10), best effort.
+
+A UI SHOULD keep slow work off its main thread. yvino's GUI, before
+appending on the UI thread, only pulls **this device's own folder** (cheap,
+and skipped if another sync holds the lock — that sync brings the same
+files), then does the full sync on a worker right after; the phone awaits a
+full sync in a background isolate before and after the action.
+
+## 6. The sync algorithm
+
+Input: the data folder `L`, the shared folder `S`, a flag `push` (default true).
+
+1. If `S` does not exist: **fail** with "shared folder missing". MUST NOT create it.
+2. List the candidate files of each side: every regular file under
+   `journal/` (any depth) whose name ends in `.jsonl`, does not start with `.`
+   (temporary files), and is not empty. Key = path relative to the side's root;
+   value = length.
+3. For every relative path `p` in the union, in sorted order:
+
+| `L` has `p` | `S` has `p` | Action |
+|---|---|---|
+| yes | no | if `push`: copy `L/p` → `S/p` (**pushed**) |
+| no | yes | copy `S/p` → `L/p` (**pulled**) |
+| same length | same length | nothing (files are immutable) |
+| `L/p` starts with the bytes of `S/p` | | if `push`: if `S/p` was modified less than **30 s** ago, leave it (**waiting**: the sync app may still be writing it); else copy `L/p` → `S/p` (**pushed**) |
+| | `S/p` starts with the bytes of `L/p` | copy `S/p` → `L/p` (**pulled**) |
+| otherwise (contents diverge) | | **keep both** (**diverged**): write `S/p`'s content to `L/<stem>~<hash>.jsonl` and, if `push`, `L/p`'s content to `S/<stem>~<hash>.jsonl`, each only if absent. Neither original is touched. |
+
+4. Return the report: pulled, pushed, diverged paths, waiting count.
+
+Notes:
+
+- Files of **every** device are copied, not only this device's: each side
+  becomes a full replica, and a file deleted from `S` is put back by the next
+  device that syncs.
+- Copying into **this device's own folder** (`journal/<my device>/…`) MUST
+  hold the device's journal lock, so a concurrent append numbers `seq` after it.
+- **Kept copy name:** `<stem>` is the file name without `.jsonl`; `<hash>` is
+  the low 32 bits of the **FNV-1a 64** hash of the copied content, as 8
+  lowercase hex digits. Every implementation MUST use the same hash, so two
+  devices that detect the same divergence write the same name (the sync then
+  converges instead of multiplying copies).
+  - offset basis `0xcbf29ce484222325`, prime `0x100000001b3`, per byte: `h ^= b; h *= prime` (wrapping 64-bit)
+  - test vector: `"a"` → `8601ec8c`
+- The comparison by length is enough for immutable files; contents are read
+  only when lengths differ.
+- A kept copy's name parses as no batch name; readers and `last_seq` handle it
+  like any other file (read, deduplicated by event id).
+
+### Invariants (MUST hold after any sync, whatever happened before)
+
+1. No file is deleted, on either side.
+2. No file's content is replaced by content that does not start with it.
+3. Every event readable on either side before the sync is readable on both after it (with `push`).
+4. Running the sync twice in a row makes the second run change nothing (except waiting files).
+5. A failed sync leaves both sides as valid as before (every write is atomic, §8).
+
+## 7. When to sync
+
+| Moment | Who |
+|---|---|
+| Before and after each write | every client (§5) |
+| Every few seconds while open (5 s desktop, 4 s phone) | GUI, API server, phone app |
+| When the app comes back to the foreground | phone app |
+| Before running a command | CLI (except the commands that sync themselves) |
+| Right after the shared folder is set | all |
+| On demand ("Sync now", `yvino sync`) | all |
+
+Concurrency:
+
+- **One sync at a time per device**: an exclusive lock file in the local
+  folder (`sync.lock`, or another name when the app already uses that one). Periodic syncs use *try-lock* and skip a round when
+  another process is syncing; explicit syncs wait.
+- Within one process, syncs are serialized (a queue on the phone).
+- After a sync that pulled files, the client re-reads the journal (a cheap
+  signature — paths + lengths — tells when the files changed) and tells the
+  user "updated from another device".
+
+## 8. Writing a file
+
+Every file written by an append or a sync MUST be written as:
+
+1. create the missing parent folders **one by one below the root**, failing
+   (as "shared folder missing") if the root is gone — never a recursive
+   create from the root: a drive unmounted during a sync must not get a
+   plain local folder in its place;
+2. write to a temporary name in the same folder, starting with `.` and not
+   ending in `.jsonl`, **unique per write** (pid + random): two threads or
+   processes may copy the same file at once;
+3. flush / fsync the file;
+4. rename over the final name;
+5. fsync the folder (where the OS allows);
+6. check the final file's length equals what was written, else fail.
+
+The rule of step 1 is for the shared side. The device's own data folder is
+its own: a sync MAY create it when missing (a new device that has written
+nothing yet receives everything), and MUST NOT take its absence for a
+vanished shared folder.
+
+## 9. Errors and status
+
+- A sync error MUST NOT fail the change that triggered it. It is recorded and
+  shown; the next sync catches up.
+- Status kept per device (`<local>/sync.json` on desktop, in memory on the phone):
+
+```json
+{
+  "folder": "/…/My Drive/yvino",
+  "last_sync": "2026-12-04T16:53:29Z",
+  "error": null,
+  "pulled": 17,
+  "pushed": 0,
+  "diverged": []
+}
+```
+
+  `last_sync` = last successful sync (kept when a later one fails); `error` =
+  why the last one failed, or null; `pulled` / `pushed` = counts of the last
+  sync that copied something; `diverged` = files with two kept contents.
+- UI: a cloud item showing the folder (short form, e.g. "Google Drive/yvino")
+  and the time of the last sync, or ⚠ with the error; its menu: sync now, open
+  the folder, stop, choose another folder.
+
+## 10. Setting the shared folder
+
+`set_folder(path)`:
+
+- empty / "off": clear `sync_folder`; the folder's files are kept.
+- the path MUST be absolute (`~/` expanded);
+- it MUST NOT be inside, or contain, the data folder or the local folder —
+  compare **resolved** paths, resolving the nearest existing ancestor when the
+  folder does not exist yet (`/var` → `/private/var` on macOS);
+- if it does not exist, create it **only if its parent exists** (the sync
+  app's folder is there); else fail ("is the sync app running?");
+- save the setting, then sync at once (the first sync may copy everything).
+
+A client SHOULD suggest the sync apps' folders it finds (`~/Library/CloudStorage/GoogleDrive-*/My Drive|Mon Drive`, Dropbox, OneDrive, iCloud Drive), skipping stale ones.
+
+On a phone, the shared folder is a folder of the phone kept by a sync app
+(two-way sync); the app needs file access to it (Android: "all files access").
+
+On Android, the shared folder MAY instead be a **document tree** picked in the
+system's own picker (Storage Access Framework): a folder of any provider that
+offers trees — Google Drive, Dropbox, the phone's storage —, its access kept
+across restarts (persistable permission), no file permission needed. The
+algorithm of §6 is the same, through the provider's document operations
+(list a folder, read, create, overwrite); there is no rename, so a file is
+written in one stream — a copy cut short is a prefix, completed by the
+longer-copy rule. A cloud provider answers from its cache and says when it is
+still loading: list again until it is done, so another device's new files
+show up. Google Drive's Android app may still serve a stale listing
+(not "loading") until it refreshes the folder itself — on its own schedule, or
+when the folder is opened in it: a client SHOULD tell the user so. (OneDrive's app offers no trees: use a sync app and a folder of the
+phone.)
+
+The sync reaches the shared side through a small store with these operations —
+`files` (relative path → length, `journal/**/*.jsonl`, hidden and empty ones
+aside), `read`, `write` (whole file, folders made inside the root), `exists`,
+`fresh` (changed < 30 s ago, from the listing's last-modified time) and
+`reachable` (the tree is still granted: else "choose it again", never a new
+folder) — of which a folder of the file system is one implementation and the
+document tree another; the algorithm of §6 does not know which. Only plain
+`journal/…` paths are sent to the provider. A provider that appends an
+extension to a created file's name gets it renamed back. Every provider call
+runs off the UI thread. Implementations: ykanban (`mobile/src-tauri/src/tree.rs`,
+`StoragePlugin.kt`), yvino (`mobile/lib/app/tree.dart`, `MainActivity.kt`).
+
+The usual setup, then: each computer points at the folder that Google Drive for
+desktop keeps (`~/Library/CloudStorage/GoogleDrive-…/My Drive/<app>`), the phone
+picks that same folder in Android's picker (Drive › My Drive › `<app>`). No sync
+app, no OAuth client of the app's own (§17 is then not needed).
+
+## 11. Backup layer (desktop)
+
+Independent of the sync, each computer keeps a local git repository
+(`<local>/backup`) mirroring its data folder:
+
+- after each write and each sync that pulled files: copy new files and files
+  that grew; **never replace a file by a shorter one**; commit (message +
+  `Device:` / `Origin:` trailers);
+- a data file shorter than its backup is reported as damage.
+
+## 12. Checks
+
+A `check` command reports, without changing anything:
+
+- unreadable lines (file, line);
+- `seq` gaps per device (lost files);
+- files shorter than their backup;
+- the shared folder unreachable, or the last sync's error;
+- how many files are only here / only there / different (informative);
+- a data folder that lives inside a sync app's folder (warning).
+
+## 13. Failure scenarios
+
+| What happens | Result |
+|---|---|
+| Shared folder missing (sync app stopped, drive unmounted) | Changes are saved locally; ⚠ shown; caught up when it is back. The folder is not recreated. |
+| Phone loses "all files access" / sync app uninstalled | Same: the phone works on its own copy. |
+| Files deleted from the shared folder | The next device to sync puts them back. |
+| Whole shared folder emptied | Same: every device holds everything. |
+| File truncated or partially downloaded in the shared folder | The longer copy is put back after 30 s; a partial pulled copy is completed later; the reader ignores an unterminated last line. |
+| Older version of a file restored by the sync app | It is a prefix of the newer one: the newer one wins. |
+| Conflict copy `name (1).jsonl` | Just another file: replicated, events read once. |
+| Same name, different content (corruption, bug) | Both contents kept on both sides, reported as diverged. |
+| Two devices write at the same time | Different files: no conflict; quantities add up. |
+| App reinstalled with the same device id, empty data folder | The pull before the first write brings its old files back: `seq` continues. |
+| Phone app data wiped | The shared folder has everything; the first sync brings it back. |
+| Device clock wrong | Replay applies creations first; order among edits follows timestamps. |
+| Two syncs at once (threads / processes) | Serialized by `sync.lock`; unique temp names make concurrent copies safe anyway. |
+| Crash during a copy | Only a hidden temp file can remain; the final file is whole or absent. |
+
+## 14. Limits
+
+- Nothing is ever deleted: the journal only grows (small JSON lines; fine for
+  years of personal data). Compaction would need a new, explicit design.
+- Sharing is as fast as the slowest sync app in the chain (seconds to minutes).
+- A device id MUST stay unique: copying the local folder (settings) to another
+  device would make two writers share a folder and a `seq` sequence.
+- With Google Drive "stream files" mode, the shared folder SHOULD be made
+  available offline, so reads do not wait for downloads.
+
+## 15. Porting checklist
+
+A new client (another platform, another app reusing this) needs:
+
+- [ ] journal writer: own device folder, one new file per write, `seq` from file names, atomic write with length check (§8), journal lock;
+- [ ] tolerant reader (§3) and order-independent replay;
+- [ ] `sync(L, S, push)` exactly as §6, same kept-copy hash (test vector `"a"` → `8601ec8c`);
+- [ ] pull before write, sync after write, periodic sync, sync on resume (§5, §7);
+- [ ] one sync at a time; never on the UI thread;
+- [ ] status + visible error, never failing a change (§9);
+- [ ] folder setting with the §10 rules;
+- [ ] tests (§16).
+
+## 16. Tests every implementation SHOULD have
+
+1. Two devices meet through the folder: a change on A is seen on B after B syncs, and back.
+2. Folder missing: the change succeeds, the error is recorded, the folder is not created; when it reappears, the next sync pushes the change. A root that vanishes just before a copy is not recreated either.
+3. Folder emptied: a device puts every file back.
+4. Truncated copy in the folder: left alone while fresh, then replaced by the full one.
+5. Longer copy in the folder that extends the local one: pulled.
+6. Diverging contents: originals untouched, both kept on both sides after two syncs, events read once.
+7. Reinstall with the same device id: the next write gets the next `seq` (also in the GUI's own-folder-only pull).
+8. Folder setting: relative path, inside the data folder (through a symlinked temp dir), missing parent — all refused; a valid one syncs at once.
+9. Hash test vector shared with the other implementations.
+
+## 17. Transport through a cloud API (no sync app)
+
+For the general public, a device needs no sync app and no folder: it signs in
+to the user's own cloud storage and talks to its API. Same journal, same
+invariants (§6); the shared folder is replaced by a **remote store** that only
+offers:
+
+| Operation | Google Drive (reference) |
+|---|---|
+| `start_token()` → a token meaning "now" | `GET changes/startPageToken` |
+| `list_all()` → files `{id, rel, size}` | `GET files?spaces=appDataFolder&q=trashed=false` (pages of 1000) |
+| `changes(token)` → changed / gone files, next token | `GET changes?spaces=appDataFolder` |
+| `read(id)` → bytes | `GET files/{id}?alt=media` |
+| `create(rel, bytes)` → `{id, rel, size}` | multipart `POST upload/drive/v3/files`, parent `appDataFolder`, name = `rel` |
+
+There is no update and no delete: a remote file, once created, is
+**immutable**, and is known by its id. The relative path (`journal/<device>/<file>.jsonl`)
+is the file's *name*; the store may hold several files with one name (two
+devices uploading at once).
+
+### Where
+
+The app's own private space of the user's storage (Google Drive
+`appDataFolder`, scope `drive.appdata`): shared by every OAuth client of the
+app's project (desktop, Android…), invisible in the Drive UI, no access to the
+user's other files, non-sensitive scope (no security audit). No root folder to
+create, so no race between two first devices. The user still sees the data in
+clear on any computer (`~/.yvino/journal`).
+
+### State kept per device (`<local>/cloud.json`)
+
+`token` (for `changes`), `full_at` (last whole listing), `files` (id → rel,
+size: the remote list), `settled` (ids already compared with the local copy),
+plus the status fields of §9 and the account e-mail.
+
+### Algorithm
+
+1. **Refresh the remote list**: if a token exists and the last whole listing is
+   less than **24 h** old, apply `changes(token)` (a gone file is removed from
+   `files` and `settled`); otherwise (or if `changes` fails) take a new
+   `start_token()` **first**, then `list_all()`, replace `files`, keep only
+   known ids in `settled`.
+2. For each remote file `(id, rel, size)`, grouped by `rel` — ignoring a `rel`
+   that is not `journal/…/<name>.jsonl` with plain components and no hidden
+   name (a remote store must not write elsewhere), and empty files:
+
+| Local `rel` | Action |
+|---|---|
+| missing | `read(id)`, write it here (**pulled**) |
+| same length | nothing |
+| different length, `id` already settled | nothing |
+| remote content extends ours | replace ours (**pulled**) |
+| ours extends the remote one | upload ours as `<stem>~<hash>.jsonl` (also written here) |
+| contents diverge | write theirs here as `<stem>~<hash>.jsonl`; upload ours as `<stem>~<hash>.jsonl` (also written here) (**diverged**) |
+
+   then add `id` to `settled`. Uploads happen only if no remote file already has that name.
+3. **Push**: every local file whose name no remote file has is uploaded
+   (`create`), whatever device wrote it; the size the store answers MUST equal
+   the bytes sent, else the sync fails (the next one compares and repairs).
+4. Save the state (also after a failure: the list stays useful).
+
+Consequences: a sync with nothing new costs **one request** (`changes`), reads
+nothing and uploads nothing; a remote file is downloaded at most once; if the
+app's remote data is deleted (the user removes it in Drive's settings), the
+next whole listing sees an empty store and every device uploads everything
+again.
+
+### When
+
+As §7, with a longer period for the network (**30 s** while open), and right
+after each local write. The phone does not wait for the cloud before a change
+(a change must work offline and at once); it syncs before showing the cellar
+at start, after each change, on resume and every 30 s.
+
+### Sign-in
+
+- Desktop: OAuth 2.0 for installed apps — the system browser, a one-shot
+  listener on `127.0.0.1:<random port>`, PKCE (S256), `state` checked,
+  `access_type=offline` → refresh token kept in `<local>/google_token.json`
+  (mode 0600); access token refreshed when expired; revoked on sign-out.
+- Android: the platform's Google sign-in (`google_sign_in`: Credential
+  Manager + Authorization API), with the project's *web* client id as
+  `serverClientId` and an Android client registered with the app's signing
+  key; tokens obtained silently afterwards; a 401 clears the cached token and
+  retries once, a second 401 means "signed out".
+- Signing out forgets the tokens; the remote files and the local journal stay.
+- An expired or revoked sign-in is a sync error like any other (§9): shown,
+  never failing a change.
+
+Setup of the project and clients: [google-setup.md](google-setup.md).
+
+### Tests (in addition to §16, with an in-memory remote)
+
+1. Two devices meet through the remote; a second sync with nothing new reads nothing.
+2. Remote data wiped: everything is uploaded again; a reinstalled device gets its files back and `seq` continues.
+3. Diverging contents: both kept, the same names on both sides, each remote id read once.
+4. A longer remote copy replaces ours; unsafe remote names are ignored.
+5. The remote unreachable: the sync fails, the local journal is untouched.
+6. The state survives a save / load round trip.
+
+## Appendix: the other variant (mutable snapshot)
+
+Sharing a **mutable snapshot** (one data file rewritten by every device)
+through the same kind of folder needs much more: a per-record merge (newest
+`updated_at` wins), tombstones for deletions ("absence never means
+deletion"), a base copy of the last sync to tell additions from deletions, id
+collision renumbering, conflict copies merged then put aside. Prefer the
+journal: its sync is a plain union of immutable files and needs none of that.
+
+An app whose *working* state is a snapshot can still follow this spec: at each
+sync it records its changes since the last one as one new journal file
+(against a local base of what it last recorded), copies the files (§6), and
+replays the journal into its snapshot when something came in. The snapshot
+stays per device and is never shared. ykanban does this with its
+`board.json` (see its journal-format.md).

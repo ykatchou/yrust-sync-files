@@ -1,0 +1,58 @@
+//! The shared side of a sync (§6, §10): a folder of the file system
+//! ([`FsShared`]), or any store with the same few operations — on Android, a
+//! document tree of a provider (Google Drive, Dropbox…) picked in the
+//! system's picker, which has no path.
+
+use crate::error::{Error, Result};
+use crate::files;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// By relative path (`journal/<device>/<file>.jsonl`).
+pub trait Shared: Send + Sync {
+    /// What it is, for the status and the messages (a path, a URI).
+    fn describe(&self) -> String;
+    /// It can be used now (it exists, it is still granted): a sync never creates it.
+    fn reachable(&self) -> Result<()>;
+    /// Its journal files (`journal/**/*.jsonl`, hidden and empty ones aside):
+    /// relative path → length.
+    fn files(&self) -> Result<BTreeMap<PathBuf, u64>>;
+    fn read(&self, rel: &Path) -> Result<Vec<u8>>;
+    /// Write a whole file (its folders made inside the root), replacing it.
+    fn write(&self, rel: &Path, bytes: &[u8]) -> Result<()>;
+    fn exists(&self, rel: &Path) -> bool;
+    /// Changed in the last 30 s: maybe still being written by the sync app.
+    fn fresh(&self, rel: &Path) -> bool;
+}
+
+/// A shared folder of the file system.
+#[derive(Debug, Clone)]
+pub struct FsShared(pub PathBuf);
+
+impl Shared for FsShared {
+    fn describe(&self) -> String {
+        self.0.display().to_string()
+    }
+    fn reachable(&self) -> Result<()> {
+        if self.0.is_dir() {
+            Ok(())
+        } else {
+            Err(Error::Missing(self.0.display().to_string()))
+        }
+    }
+    fn files(&self) -> Result<BTreeMap<PathBuf, u64>> {
+        Ok(files::files(&self.0, None))
+    }
+    fn read(&self, rel: &Path) -> Result<Vec<u8>> {
+        files::read(&self.0.join(rel))
+    }
+    fn write(&self, rel: &Path, bytes: &[u8]) -> Result<()> {
+        files::write(&self.0, &self.0.join(rel), bytes)
+    }
+    fn exists(&self, rel: &Path) -> bool {
+        self.0.join(rel).exists()
+    }
+    fn fresh(&self, rel: &Path) -> bool {
+        files::fresh(&self.0.join(rel))
+    }
+}
