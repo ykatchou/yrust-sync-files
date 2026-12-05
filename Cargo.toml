@@ -7,6 +7,9 @@ description = "Share an app's append-only journal between devices without a serv
 authors = ["Yoann Katchourine"]
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/ykatchou/yrust-sync-files"
+keywords = ["sync", "journal", "offline-first", "replication", "google-drive"]
+categories = ["filesystem"]
 
 [lib]
 name = "sync_files"

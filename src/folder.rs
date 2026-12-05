@@ -124,9 +124,14 @@ pub fn in_cloud(p: &Path) -> bool {
 /// Folders of sync apps found on this computer: (name, suggested folder
 /// `<sync app folder>/<app>`). Old, unmounted copies are skipped.
 pub fn cloud_folders(app: &str) -> Vec<(String, PathBuf)> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
+    match dirs::home_dir() {
+        Some(home) => cloud_folders_in(&home, app),
+        None => Vec::new(),
+    }
+}
+
+/// [`cloud_folders`] under a given home folder.
+pub fn cloud_folders_in(home: &Path, app: &str) -> Vec<(String, PathBuf)> {
     let mut found = Vec::new();
     if let Ok(entries) = std::fs::read_dir(home.join("Library/CloudStorage")) {
         let mut entries: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
@@ -171,8 +176,13 @@ pub fn cloud_folders(app: &str) -> Vec<(String, PathBuf)> {
 /// rest of the path ("Google Drive/yvino"); a phone's storage as "Phone/…";
 /// else with `~`.
 pub fn short_label(folder: &Path) -> String {
+    short_label_in(dirs::home_dir().as_deref(), folder)
+}
+
+/// [`short_label`] with a given home folder (`None`: none known).
+pub fn short_label_in(home: Option<&Path>, folder: &Path) -> String {
     let text = folder.display().to_string();
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = home {
         if let Ok(rest) = folder.strip_prefix(home.join("Library/CloudStorage")) {
             let mut parts = rest
                 .components()

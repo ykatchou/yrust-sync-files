@@ -29,12 +29,10 @@ pub mod shared;
 pub use error::{Error, Result};
 pub use files::{beside, journal_files, short_hash, write_atomic, write_atomic_in};
 pub use folder::{
-    FolderError, canon, cloud_folders, expand, in_cloud, pick_folder, short_label, usable_folder,
+    FolderError, canon, cloud_folders, cloud_folders_in, expand, in_cloud, pick_folder,
+    short_label, short_label_in, usable_folder,
 };
 pub use lock::DirLock;
 pub use mirror::{Compare, Mirror, Own, POLL_EVERY, Report, Status};
 pub use remote::{Change, Remote, RemoteFile, RemoteList, safe_rel, sync_remote};
 pub use shared::{FsShared, Shared};
-
-#[cfg(test)]
-mod tests;
