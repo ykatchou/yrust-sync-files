@@ -170,8 +170,8 @@ Notes:
 
 | Moment | Who |
 |---|---|
-| Before and after each write | every client (§5) |
-| Every few seconds while open (5 s desktop, 4 s phone) | GUI, API server, phone app |
+| Before and after each write | every client (§5); an interface only pulls its own folder without waiting, or nothing once the device has files of its own (see below) |
+| Every few seconds while open (5 s desktop, 4 s phone; 15 s for an Android document tree, listed through its provider) | GUI, API server, phone app |
 | When the app comes back to the foreground | phone app |
 | Before running a command | CLI (except the commands that sync themselves) |
 | Right after the shared folder is set | all |
@@ -186,6 +186,20 @@ Concurrency:
 - After a sync that pulled files, the client re-reads the journal (a cheap
   signature — paths + lengths — tells when the files changed) and tells the
   user "updated from another device".
+
+Responsiveness — the shared side may take seconds (a cloud provider
+downloading, a phone offline), so:
+
+- **an interface never waits for a sync**: at start it shows the device's own
+  copy first, then syncs; a change is made on the device's copy at once, then
+  synced. The only wait allowed is the first sync of a device that has no file
+  of its own yet (a new install, a reinstall): it brings back the device's
+  earlier files, so `seq` continues;
+- **a sync never holds the app's data lock while it talks to the shared
+  side**: only its local steps (recording changes, replaying the journal) take
+  the lock that the app's readers and writers take;
+- reading the journal and computing its signature grow with the number of
+  files: they run off the interface's thread.
 
 ## 8. Writing a file
 
@@ -433,8 +447,8 @@ again.
 
 As §7, with a longer period for the network (**30 s** while open), and right
 after each local write. The phone does not wait for the cloud before a change
-(a change must work offline and at once); it syncs before showing the cellar
-at start, after each change, on resume and every 30 s.
+(a change must work offline and at once); it shows the cellar first and then
+syncs at start, after each change, on resume and every 30 s.
 
 ### Sign-in
 
