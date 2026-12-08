@@ -11,7 +11,8 @@
 //!   event of each id, bad lines reported, an unterminated last line (a
 //!   write in progress) ignored, packs read through their body — through
 //!   the local cache when the app gives one;
-//! - [`Journal::pack`]: the device's older files gathered into a pack,
+//! - [`Journal::pack`]: the device's files of past days gathered into
+//!   packs — one per day for the last 30 days, one per month before —,
 //!   verified, traced; the files stay until a sync finds the pack verified
 //!   on both sides (§18) — they go to the attic then (§20).
 
@@ -47,25 +48,38 @@ pub struct Read<E> {
     pub issues: Vec<Issue>,
 }
 
-/// When [`Journal::pack`] gathers files.
+/// When [`Journal::pack`] gathers files (§18): one pack per past day for the
+/// last `daily_days` days, one per month before.
 #[derive(Clone, Debug)]
 pub struct Policy {
-    /// A new pack once this many of the device's files (not packs) are old enough.
-    pub min_files: usize,
     /// A file younger than this is left alone (still travelling).
     pub min_age: Duration,
-    /// The packs are merged into one once there are this many.
-    pub merge_at: usize,
+    /// Past days younger than this many days get a pack each; older ones,
+    /// one per month.
+    pub daily_days: u32,
 }
 
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            min_files: 64,
             min_age: Duration::from_secs(3600),
-            merge_at: 8,
+            daily_days: 30,
         }
     }
+}
+
+/// What a file of a device's folder goes into (§18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Period {
+    Day(chrono::NaiveDate),
+    /// Year, month.
+    Month(i32, u32),
+}
+
+/// The UTC day a journal file's name starts with (`YYYYMMDDT…`).
+fn day_of(rel: &str) -> Option<chrono::NaiveDate> {
+    let name = rel.rsplit('/').next()?;
+    chrono::NaiveDate::parse_from_str(name.get(..8)?, "%Y%m%d").ok()
 }
 
 /// A device's journal: the data folder holding `journal/`, and where its lock
@@ -235,18 +249,58 @@ impl Journal {
 
     // ---------- Packs ----------
 
-    /// Gather `device`'s older files into a pack when `policy` says so (§18),
-    /// or merge its packs. Under the journal lock; the pack is verified as
-    /// built and as written, and traced. Nothing is removed here: a sync
-    /// removes the covered files once the pack is verified on both sides.
-    /// Returns the pack written, if any.
-    pub fn pack(&self, device: &str, policy: &Policy) -> Result<Option<PathBuf>> {
+    /// Gather `device`'s files of past days into packs (§18): one per day
+    /// for the last `policy.daily_days` days, one per month before — each
+    /// new pack holding every file and pack of its period not yet held by
+    /// one, so it covers them all. Under the journal lock; each pack is
+    /// verified as built and as written, and traced. Nothing is removed
+    /// here: a sync removes the covered files once the pack is verified on
+    /// both sides. Returns the packs written.
+    pub fn pack(&self, device: &str, policy: &Policy) -> Result<Vec<PathBuf>> {
+        self.pack_at(device, policy, SystemTime::now())
+    }
+
+    /// [`Journal::pack`] as if it were `now`.
+    pub fn pack_at(&self, device: &str, policy: &Policy, now: SystemTime) -> Result<Vec<PathBuf>> {
         if !valid_device(device) {
             return Err(Error::Other(format!("invalid device id: {device}")));
         }
         let _lock = self.lock()?;
+        let today = DateTime::<Utc>::from(now).date_naive();
         let own = pack::own_files(&self.root, device);
-        let now = SystemTime::now();
+        // The packs first: what they hold is not gathered again.
+        let mut cover = pack::Coverage::default();
+        let mut pack_bytes = Vec::new();
+        for rel in own.keys().filter(|r| pack::is_pack(r)) {
+            let bytes = files::read(&self.root.join(rel))?;
+            if cover.add(rel, &bytes) {
+                pack_bytes.push((rel.clone(), bytes));
+            }
+        }
+        let period = |days: &[chrono::NaiveDate]| -> Option<Period> {
+            let (first, last) = (*days.iter().min()?, *days.iter().max()?);
+            if last >= today {
+                return None; // the day is not over
+            }
+            if (today - last).num_days() > i64::from(policy.daily_days) {
+                use chrono::Datelike;
+                Some(Period::Month(last.year(), last.month()))
+            } else {
+                // A pack of several days (made before) waits for its month.
+                (first == last).then_some(Period::Day(last))
+            }
+        };
+        let mut groups: std::collections::BTreeMap<Period, Vec<(PathBuf, Vec<u8>)>> = Default::default();
+        for (rel, bytes) in pack_bytes {
+            if !cover.holding(&rel, &bytes).is_empty() {
+                continue; // superseded
+            }
+            let m = pack::manifest(&bytes).expect("verified").0;
+            let days: Option<Vec<_>> = m.files.iter().map(|(r, ..)| day_of(r)).collect();
+            if let Some(p) = days.as_deref().and_then(period) {
+                groups.entry(p).or_default().push((rel, bytes));
+            }
+        }
         let old = |rel: &PathBuf| {
             std::fs::metadata(self.root.join(rel))
                 .and_then(|m| m.modified())
@@ -254,37 +308,41 @@ impl Journal {
                 .and_then(|t| now.duration_since(t).ok())
                 .is_some_and(|age| age >= policy.min_age)
         };
-        let plain: Vec<&PathBuf> = own.keys().filter(|r| !pack::is_pack(r) && old(r)).collect();
-        let packs: Vec<&PathBuf> = own.keys().filter(|r| pack::is_pack(r)).collect();
-        let chosen: Vec<&PathBuf> = if plain.len() >= policy.min_files.max(1) {
-            plain
-        } else if packs.len() >= policy.merge_at.max(2) {
-            packs
-        } else {
-            return Ok(None);
-        };
-        let mut sources = Vec::new();
-        for rel in chosen {
-            let bytes = files::read(&self.root.join(rel))?;
-            // Whole lines only: a file cut short is left as it is.
-            let whole = if pack::is_pack(rel) {
-                pack::verify(&bytes).is_some()
-            } else {
-                bytes.ends_with(b"\n")
+        for rel in own.keys().filter(|r| !pack::is_pack(r)) {
+            let Some(p) = day_of(&files::rel_text(rel)).and_then(|d| period(&[d])) else {
+                continue;
             };
-            if whole {
-                sources.push((rel.clone(), bytes));
+            if !old(rel) {
+                continue;
+            }
+            let bytes = files::read(&self.root.join(rel))?;
+            // Whole lines only (a file cut short is left as it is), and not
+            // one a pack holds already.
+            if bytes.ends_with(b"\n") && cover.holding(rel, &bytes).is_empty() {
+                groups.entry(p).or_default().push((rel.clone(), bytes));
             }
         }
-        if sources.len() < 2 {
-            return Ok(None);
+        let mut written = Vec::new();
+        for (_, mut sources) in groups {
+            if sources.len() < 2 {
+                continue; // one file for its period already
+            }
+            sources.sort_by(|a, b| a.0.cmp(&b.0));
+            if let Some(path) = self.write_pack(device, &sources)? {
+                written.push(path);
+            }
         }
+        Ok(written)
+    }
+
+    /// One pack of `sources`, written, read back and traced.
+    fn write_pack(&self, device: &str, sources: &[(PathBuf, Vec<u8>)]) -> Result<Option<PathBuf>> {
         let last_seq = sources
             .iter()
             .map(|(rel, bytes)| self.seq_in(device, rel, bytes))
             .max()
             .unwrap_or(0);
-        let (name, bytes) = pack::build(device, last_seq, &sources);
+        let (name, bytes) = pack::build(device, last_seq, sources);
         if pack::verify(&bytes).is_none() {
             return Err(Error::Other(format!("{name}: built wrong")));
         }

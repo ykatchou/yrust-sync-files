@@ -8,18 +8,24 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use sync_files::pack::{self, Coverage};
 use sync_files::{Journal, Mirror, Own, Policy, RemoteList, Safe, Shared, files, sync_remote};
 
-/// Pack as soon as there are 3 files (no age needed), merge 2 packs.
+/// Pack without waiting for files to travel.
 fn eager() -> Policy {
     Policy {
-        min_files: 3,
         min_age: Duration::ZERO,
-        merge_at: 2,
+        ..Policy::default()
     }
 }
+
+/// Tomorrow: today's files are of a past day.
+fn tomorrow() -> SystemTime {
+    SystemTime::now() + DAY
+}
+
+const DAY: Duration = Duration::from_secs(86_400);
 
 struct Dev {
     name: String,
@@ -66,8 +72,21 @@ impl Dev {
     fn ids(&self) -> Vec<String> {
         ids_of(&self.journal())
     }
+    /// Pack as tomorrow: today's files make one pack.
     fn pack(&self) -> Option<PathBuf> {
-        self.journal().pack(&self.name, &eager()).unwrap()
+        let mut v = self.pack_at(tomorrow());
+        assert!(v.len() <= 1, "{v:?}");
+        v.pop()
+    }
+    fn pack_at(&self, now: SystemTime) -> Vec<PathBuf> {
+        self.journal().pack_at(&self.name, &eager(), now).unwrap()
+    }
+    /// A batch file of `day` (`YYYYMMDD`) holding the event `seq`.
+    fn put(&self, day: &str, seq: u64) {
+        let dir = self.data.join("journal").join(&self.name);
+        fs::create_dir_all(&dir).unwrap();
+        let line = json!({"id": format!("e-{}-{seq}", self.name), "device": self.name, "seq": seq});
+        fs::write(dir.join(format!("{day}T120000000Z-{seq:06}.jsonl")), format!("{line}\n")).unwrap();
     }
     fn plain(&self) -> usize {
         names(&self.data)
@@ -131,49 +150,109 @@ fn a_pack_holds_its_files_byte_for_byte_and_removes_nothing() {
 }
 
 #[test]
-fn not_enough_files_no_pack() {
+fn today_and_lone_days_make_no_pack() {
     let root = tmp("pfew");
     let a = Dev::new(&root, "a");
-    a.write(2);
-    assert!(a.pack().is_none());
-    let old = Policy {
-        min_files: 1,
-        min_age: Duration::from_secs(3600),
-        merge_at: 8,
-    };
     a.write(3);
     assert!(
-        a.journal().pack("a", &old).unwrap().is_none(),
+        a.journal().pack_at("a", &eager(), SystemTime::now()).unwrap().is_empty(),
+        "the day is not over"
+    );
+    let slow = Policy {
+        min_age: 2 * DAY,
+        ..Policy::default()
+    };
+    assert!(
+        a.journal().pack_at("a", &slow, tomorrow()).unwrap().is_empty(),
         "files younger than min_age stay"
+    );
+    let b = Dev::new(&root, "b");
+    b.put("20261201", 1);
+    b.put("20261202", 2);
+    assert!(
+        b.pack_at(at("20261210")).is_empty(),
+        "one file of its day already"
     );
 }
 
+/// Noon UTC of `day` (`YYYYMMDD`).
+fn at(day: &str) -> SystemTime {
+    let d = chrono::NaiveDate::parse_from_str(day, "%Y%m%d").unwrap();
+    d.and_hms_opt(12, 0, 0).unwrap().and_utc().into()
+}
+
+fn listed(p: &Path) -> Vec<String> {
+    let m = pack::verify(&fs::read(p).unwrap()).expect("verified");
+    m.files.iter().map(|f| f.0.rsplit('/').next().unwrap()[..8].to_string()).collect()
+}
+
 #[test]
-fn merged_packs_keep_every_entry_at_its_new_offset() {
-    let root = tmp("pmerge");
+fn one_pack_per_past_day_for_thirty_days_then_one_per_month() {
+    let root = tmp("pdays");
     let drive = drive(&root);
     let a = Dev::new(&root, "a");
-    a.write(3);
-    a.pack().unwrap();
-    a.mirror(&drive).sync().unwrap();
-    a.write(3);
-    a.pack().unwrap();
-    a.mirror(&drive).sync().unwrap();
-    assert_eq!(packs(&a.data).len(), 2);
-    let merged = a.pack().expect("merged");
-    let m = pack::verify(&fs::read(&merged).unwrap()).expect("verified");
-    assert_eq!(m.files.len(), 6, "the files of both packs");
-    assert_eq!(m.last_seq, 6);
-    a.mirror(&drive).sync().unwrap();
+    let mut seq = 0;
+    for day in ["20261005", "20261020", "20261020", "20261108", "20261108", "20261109", "20261109", "20261109", "20261110"] {
+        seq += 1;
+        a.put(day, seq);
+    }
+    // On December 9: Nov 8 is more than 30 days old, Nov 9 is not.
+    let mut made: Vec<Vec<String>> = a.pack_at(at("20261209")).iter().map(|p| listed(p)).collect();
+    made.sort();
     assert_eq!(
-        packs(&a.data),
-        vec![merged.strip_prefix(&a.data).unwrap().to_path_buf()]
+        made,
+        vec![
+            vec!["20261005".to_string(), "20261020".into(), "20261020".into()],
+            vec!["20261108".to_string(), "20261108".into()],
+            vec!["20261109".to_string(), "20261109".into(), "20261109".into()],
+        ],
+        "October in one pack (its lone Oct 5 file with it), November 8 in November's, November 9 in its day's; November 10 alone stays"
     );
+    a.mirror(&drive).sync().unwrap();
+    assert_eq!(a.plain(), 1, "Nov 10, alone in its day");
+    // Three days later November 9 and 10 join November's pack.
+    let made = a.pack_at(at("20261212"));
+    assert_eq!(made.len(), 1);
+    assert_eq!(listed(&made[0]), ["20261108", "20261108", "20261109", "20261109", "20261109", "20261110"]);
+    a.mirror(&drive).sync().unwrap();
+    let mut left: Vec<String> = names(&a.data).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left.len(), 2, "October's pack, November's pack: {left:?}");
+    assert_eq!(a.ids().len(), 9, "every event still read");
+    assert!(a.pack_at(at("20261212")).is_empty(), "nothing more to do");
+}
+
+#[test]
+fn an_older_pack_of_several_days_waits_for_its_month() {
+    let root = tmp("pold");
+    let drive = drive(&root);
+    let a = Dev::new(&root, "a");
+    for (seq, day) in [(1, "20261201"), (2, "20261202"), (3, "20261203")] {
+        a.put(day, seq);
+    }
+    // A pack as the former policy made it: several days in one.
+    let sources: Vec<(PathBuf, Vec<u8>)> = names(&a.data)
+        .into_iter()
+        .map(|r| (r.clone(), fs::read(a.data.join(&r)).unwrap()))
+        .collect();
+    let (name, bytes) = pack::build("a", 3, &sources);
+    fs::write(a.data.join("journal/a").join(&name), bytes).unwrap();
+    a.mirror(&drive).sync().unwrap();
     assert_eq!(a.plain(), 0);
+    a.put("20261203", 4);
+    a.put("20261204", 5);
+    a.put("20261204", 6);
+    let made = a.pack_at(at("20261210"));
+    assert_eq!(made.len(), 1, "December 4 only: the old pack stays as it is");
+    assert_eq!(listed(&made[0]), ["20261204", "20261204"]);
+    a.mirror(&drive).sync().unwrap();
+    // In January, December goes into one pack, the old one with it.
+    let made = a.pack_at(at("20270110"));
+    assert_eq!(made.len(), 1);
+    assert_eq!(listed(&made[0]).len(), 6);
+    a.mirror(&drive).sync().unwrap();
+    assert_eq!(names(&a.data).len(), 1, "{:?}", names(&a.data));
     assert_eq!(a.ids().len(), 6);
-    assert_eq!(a.journal().last_seq("a"), 6);
-    a.write(1);
-    assert_eq!(a.journal().last_seq("a"), 7);
 }
 
 #[test]

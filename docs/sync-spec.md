@@ -526,11 +526,20 @@ nothing: it is copied like any file, and nothing is ever removed on its word.
 
 ### Making one (the device's own files only, under its journal lock)
 
-- when at least `min_files` (64) of its own plain files are older than
-  `min_age` (1 h: they have travelled), all of them — whole lines only — go
-  into one new pack;
-- when it has `merge_at` (8) packs, they go into one: the new manifest keeps
-  every entry of theirs, offsets moved;
+Packs follow the calendar (UTC days, read from the files' names), so that a
+device keeps about one file per day of the last month and one per month
+before, whatever it writes:
+
+- the files of the day in progress stay as they are, and so does any file
+  younger than `min_age` (1 h: it has not travelled yet);
+- a past day of the last `daily_days` (30) days gets **one pack**: all its
+  files and packs not yet held by a pack — a day with one file keeps it;
+- a day older than that goes into its **month's pack**: the month's files,
+  day packs and former month pack, all of them, into one new pack;
+- a pack made before spanning several days (the former count-based packs)
+  waits for its month and goes into it whole (into its last day's month);
+- a new pack always holds **every** file and pack it replaces, so it covers
+  each of them by the rule below (no other kind of coverage exists);
 - the pack is verified as built, written (§8), read back and compared;
 - **nothing is removed then**: its files stay until a sync finds the pack
   verified on both sides.
@@ -557,7 +566,7 @@ each other.
 ### Tests
 
 1. A pack holds its files byte for byte and removes nothing; the same files give the same pack.
-2. Merged packs list every file at its new offset; `last_seq` follows on.
+2. Past days get a pack each for 30 days, then one per month, merging the day packs and the former month pack; a lone file of a day, the day in progress and files younger than `min_age` stay; a pack of several days waits for its month; `last_seq` follows on.
 3. A damaged, cut or extended pack is not verified and covers nothing.
 4. Files go once the pack is verified on both sides, each in the attic; another device files its copies away; a new device gets the pack only; one more round does nothing.
 5. A pack on one side only (a pull) removes nothing.

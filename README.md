@@ -29,7 +29,7 @@ in all three repositories (`just spec-sync`, `just spec-check`).
 - **Everything is traced**: each file a sync pulled, pushed, kept twice or
   removed, each pack written, each damaged pack met, each sync error — with
   its length and hash — in the device's `sync-trace.jsonl`.
-- **Loading stays fast**: older files go into packs (the number of files
+- **Loading stays fast**: past days go into packs — one a day for the last 30 days, one a month before — (the number of files
   stops growing), and a local read cache spares opening each one.
 - **Nothing shrinks.** A copy is replaced only by a longer one that starts
   with it. A sync app's partial download is completed later; a shorter copy
@@ -112,7 +112,7 @@ let journal = Journal::new("/Users/me/.app", local).cache(format!("{local}/journ
 journal.append("mac-x1y2", events.len(), |first_seq, ts| Ok((lines(first_seq, ts), ())))?;
 let read = journal.read(|e: &MyEvent| e.id.as_str()); // first of each id, issues reported
 let changed = journal.signature();                    // cheap: re-read when it changes
-journal.pack("mac-x1y2", &Policy::default())?;        // after a sync: older files into a pack
+journal.pack("mac-x1y2", &Policy::default())?;        // after a sync: past days into packs (1 a day, then 1 a month)
 Safe::new(local).restore("/Users/me/.app".as_ref())?; // put the attic back, if ever needed
 ```
 
