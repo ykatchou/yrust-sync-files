@@ -290,7 +290,8 @@ impl Journal {
                 (first == last).then_some(Period::Day(last))
             }
         };
-        let mut groups: std::collections::BTreeMap<Period, Vec<(PathBuf, Vec<u8>)>> = Default::default();
+        let mut groups: std::collections::BTreeMap<Period, Vec<(PathBuf, Vec<u8>)>> =
+            Default::default();
         for (rel, bytes) in pack_bytes {
             if !cover.holding(&rel, &bytes).is_empty() {
                 continue; // superseded

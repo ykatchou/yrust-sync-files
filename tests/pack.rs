@@ -86,7 +86,11 @@ impl Dev {
         let dir = self.data.join("journal").join(&self.name);
         fs::create_dir_all(&dir).unwrap();
         let line = json!({"id": format!("e-{}-{seq}", self.name), "device": self.name, "seq": seq});
-        fs::write(dir.join(format!("{day}T120000000Z-{seq:06}.jsonl")), format!("{line}\n")).unwrap();
+        fs::write(
+            dir.join(format!("{day}T120000000Z-{seq:06}.jsonl")),
+            format!("{line}\n"),
+        )
+        .unwrap();
     }
     fn plain(&self) -> usize {
         names(&self.data)
@@ -155,7 +159,10 @@ fn today_and_lone_days_make_no_pack() {
     let a = Dev::new(&root, "a");
     a.write(3);
     assert!(
-        a.journal().pack_at("a", &eager(), SystemTime::now()).unwrap().is_empty(),
+        a.journal()
+            .pack_at("a", &eager(), SystemTime::now())
+            .unwrap()
+            .is_empty(),
         "the day is not over"
     );
     let slow = Policy {
@@ -163,7 +170,10 @@ fn today_and_lone_days_make_no_pack() {
         ..Policy::default()
     };
     assert!(
-        a.journal().pack_at("a", &slow, tomorrow()).unwrap().is_empty(),
+        a.journal()
+            .pack_at("a", &slow, tomorrow())
+            .unwrap()
+            .is_empty(),
         "files younger than min_age stay"
     );
     let b = Dev::new(&root, "b");
@@ -183,7 +193,10 @@ fn at(day: &str) -> SystemTime {
 
 fn listed(p: &Path) -> Vec<String> {
     let m = pack::verify(&fs::read(p).unwrap()).expect("verified");
-    m.files.iter().map(|f| f.0.rsplit('/').next().unwrap()[..8].to_string()).collect()
+    m.files
+        .iter()
+        .map(|f| f.0.rsplit('/').next().unwrap()[..8].to_string())
+        .collect()
 }
 
 #[test]
@@ -192,12 +205,19 @@ fn one_pack_per_past_day_for_thirty_days_then_one_per_month() {
     let drive = drive(&root);
     let a = Dev::new(&root, "a");
     let mut seq = 0;
-    for day in ["20261005", "20261020", "20261020", "20261108", "20261108", "20261109", "20261109", "20261109", "20261110"] {
+    for day in [
+        "20261005", "20261020", "20261020", "20261108", "20261108", "20261109", "20261109",
+        "20261109", "20261110",
+    ] {
         seq += 1;
         a.put(day, seq);
     }
     // On December 9: Nov 8 is more than 30 days old, Nov 9 is not.
-    let mut made: Vec<Vec<String>> = a.pack_at(at("20261209")).iter().map(|p| listed(p)).collect();
+    let mut made: Vec<Vec<String>> = a
+        .pack_at(at("20261209"))
+        .iter()
+        .map(|p| listed(p))
+        .collect();
     made.sort();
     assert_eq!(
         made,
@@ -213,9 +233,17 @@ fn one_pack_per_past_day_for_thirty_days_then_one_per_month() {
     // Three days later November 9 and 10 join November's pack.
     let made = a.pack_at(at("20261212"));
     assert_eq!(made.len(), 1);
-    assert_eq!(listed(&made[0]), ["20261108", "20261108", "20261109", "20261109", "20261109", "20261110"]);
+    assert_eq!(
+        listed(&made[0]),
+        [
+            "20261108", "20261108", "20261109", "20261109", "20261109", "20261110"
+        ]
+    );
     a.mirror(&drive).sync().unwrap();
-    let mut left: Vec<String> = names(&a.data).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    let mut left: Vec<String> = names(&a.data)
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
     left.sort();
     assert_eq!(left.len(), 2, "October's pack, November's pack: {left:?}");
     assert_eq!(a.ids().len(), 9, "every event still read");
@@ -243,7 +271,11 @@ fn an_older_pack_of_several_days_waits_for_its_month() {
     a.put("20261204", 5);
     a.put("20261204", 6);
     let made = a.pack_at(at("20261210"));
-    assert_eq!(made.len(), 1, "December 4 only: the old pack stays as it is");
+    assert_eq!(
+        made.len(),
+        1,
+        "December 4 only: the old pack stays as it is"
+    );
     assert_eq!(listed(&made[0]), ["20261204", "20261204"]);
     a.mirror(&drive).sync().unwrap();
     // In January, December goes into one pack, the old one with it.
