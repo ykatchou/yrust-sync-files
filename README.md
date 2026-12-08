@@ -29,8 +29,9 @@ in all three repositories (`just spec-sync`, `just spec-check`).
 - **Everything is traced**: each file a sync pulled, pushed, kept twice or
   removed, each pack written, each damaged pack met, each sync error — with
   its length and hash — in the device's `sync-trace.jsonl`.
-- **Loading stays fast**: past days go into packs — one a day for the last 30 days, one a month before — (the number of files
-  stops growing), and a local read cache spares opening each one.
+- **Loading stays fast**: past days go into packs — one a day for the last
+  30 days, one a month before — so the number of files stops growing, and a
+  local read cache spares opening each one.
 - **Nothing shrinks.** A copy is replaced only by a longer one that starts
   with it. A sync app's partial download is completed later; a shorter copy
   in the shared folder that changed less than 30 s ago is left alone, because
