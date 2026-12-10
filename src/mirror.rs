@@ -14,17 +14,18 @@
 //!   pack is verified on both sides, and after the file is kept in the
 //!   device's attic (§18, §20) — every removal and copy is traced there;
 //! - a sync error never fails a change: it is recorded (the status file) and
-//!   the next sync catches up. The shared folder is never created by a sync.
+//!   the next sync catches up; a file that fails does not keep the others
+//!   from travelling. The shared folder is never created by a sync.
 
-use crate::error::Error;
+use crate::error::{Error, Fails};
 use crate::files::{self, JOURNAL_DIR, beside, read, write};
 use crate::lock::DirLock;
-use crate::pack::{self, Coverage};
+use crate::pack::{self, Check, Coverage};
 use crate::safe::{Safe, Trace};
 use crate::shared::{FsShared, Shared};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -164,6 +165,12 @@ impl Own {
 }
 
 type Messages = Arc<dyn Fn(&Error) -> String + Send + Sync>;
+
+/// The journal files of each side of a sync: relative path → length.
+struct Sides {
+    here: BTreeMap<PathBuf, u64>,
+    there: BTreeMap<PathBuf, u64>,
+}
 
 /// The sync of one data folder with one shared side.
 #[derive(Clone)]
@@ -340,12 +347,15 @@ impl Mirror {
     pub fn pull_own(&self) -> Option<Result<Report, String>> {
         let only = self.own.as_ref()?.folder()?;
         let _lock = DirLock::try_exclusive(&self.state, &self.sync_lock).ok()??;
-        Some(
-            self.shared
-                .reachable()
-                .and_then(|()| self.copy_both_ways(false, Some(&only)))
-                .map_err(|e| self.text(&e)),
-        )
+        let mut report = Report::default();
+        let result = self
+            .shared
+            .reachable()
+            .and_then(|()| self.copy_both_ways(false, Some(&only), &mut report))
+            .map_err(|e| self.text(&e));
+        // What was copied is traced even when a later file failed.
+        self.the_safe().trace_report(&self.via, &report);
+        Some(result.map(|()| report))
     }
 
     fn lock(&self) -> Result<DirLock, String> {
@@ -353,16 +363,19 @@ impl Mirror {
     }
 
     fn sync_locked(&self, push: bool) -> Result<Report, String> {
+        let mut report = Report::default();
         let result = self
             .shared
             .reachable()
-            .and_then(|()| self.copy_both_ways(push, None))
+            .and_then(|()| self.copy_both_ways(push, None, &mut report))
             .map_err(|e| self.text(&e));
         let safe = self.the_safe();
+        // What was copied is traced even when a later file failed.
+        safe.trace_report(&self.via, &report);
         let before = self.status();
         match &result {
-            Ok(r) => {
-                safe.trace_report(&self.via, r);
+            Ok(()) => {
+                let r = &report;
                 let unverified: Vec<String> =
                     r.unverified.iter().map(|p| files::rel_text(p)).collect();
                 safe.trace(
@@ -390,7 +403,7 @@ impl Mirror {
                 self.write_status(|s| s.error = Some(e.clone()))
             }
         }
-        result
+        result.map(|()| report)
     }
 
     fn guard(&self, rel: &Path) -> crate::Result<Option<DirLock>> {
@@ -401,104 +414,133 @@ impl Mirror {
     }
 
     /// The algorithm of §6.
-    fn copy_both_ways(&self, push: bool, only: Option<&Path>) -> crate::Result<Report> {
-        let lr = self.data.as_path();
+    /// What it did, even when it fails midway, is in `report`.
+    fn copy_both_ways(
+        &self,
+        push: bool,
+        only: Option<&Path>,
+        report: &mut Report,
+    ) -> crate::Result<()> {
         let sh = self.shared.as_ref();
-        files::own_root(lr)?;
-        let mut here = files::files(&self.data, only);
-        let mut there: BTreeMap<PathBuf, u64> = sh
-            .files()?
-            .into_iter()
-            .filter(|(k, _)| only.is_none_or(|o| k.starts_with(o)))
+        files::own_root(&self.data)?;
+        let mut sides = Sides {
+            here: files::files(&self.data, only),
+            there: sh
+                .files()?
+                .into_iter()
+                .filter(|(k, _)| only.is_none_or(|o| k.starts_with(o)))
+                .collect(),
+        };
+        // A file that fails is skipped, the others still travel (§6).
+        let mut fails = Fails::default();
+        let rels: BTreeSet<PathBuf> = sides
+            .here
+            .keys()
+            .chain(sides.there.keys())
+            .cloned()
             .collect();
         // The verified packs of both sides, and the files they cover (§18):
         // those are not copied (the pack carries them).
-        let mut report = Report::default();
         let mut cover = Coverage::default();
-        let mut packs: Vec<PathBuf> = here
-            .keys()
-            .chain(there.keys())
-            .filter(|r| pack::is_pack(r))
-            .cloned()
-            .collect();
-        packs.dedup();
-        packs.sort();
-        packs.dedup();
-        for rel in &packs {
-            let (h, t) = (here.get(rel), there.get(rel));
-            let bytes = match (h, t) {
-                (Some(x), y) if y.is_none_or(|y| x >= y) => read(&self.data.join(rel))?,
-                _ => sh.read(rel)?,
+        for rel in rels.iter().filter(|r| pack::is_pack(r)) {
+            let checked = match (sides.here.get(rel), sides.there.get(rel)) {
+                // Ours, checked once (a pack is written whole).
+                (Some(x), y) if y.is_none_or(|y| x >= y) => {
+                    pack::check_file(&self.data.join(rel)).map(|c| (c, *x))
+                }
+                _ => sh.read(rel).map(|b| (pack::check(&b), b.len() as u64)),
             };
-            let whole = pack::manifest(&bytes)
-                .is_some_and(|(m, at)| at as u64 + m.len == bytes.len() as u64);
-            if !cover.add(rel, &bytes) && whole {
-                report.unverified.push(rel.clone());
+            match fails.file(rel, checked)? {
+                Some((Check::Verified(m), len)) => cover.add_verified(rel, len, &m),
+                Some((Check::Damaged, _)) => report.unverified.push(rel.clone()),
+                Some((Check::Partial, _)) | None => {}
             }
         }
-        let mut rels: Vec<PathBuf> = here.keys().chain(there.keys()).cloned().collect();
-        rels.sort();
-        rels.dedup();
         for rel in &rels {
-            let a = self.data.join(rel);
-            let listed = |n: Option<&u64>| n.is_some_and(|n| cover.listed(rel, *n));
-            if listed(here.get(rel)) || listed(there.get(rel)) {
+            let lens = (sides.here.get(rel).copied(), sides.there.get(rel).copied());
+            let listed = |n: Option<u64>| n.is_some_and(|n| cover.listed(rel, n));
+            if listed(lens.0) || listed(lens.1) || fails.failed(rel) {
                 continue;
             }
-            match (here.get(rel).copied(), there.get(rel).copied()) {
-                (Some(n), None) if push => {
-                    sh.write(rel, &read(&a)?)?;
-                    there.insert(rel.clone(), n);
-                    report.pushed.push(rel.clone());
-                }
-                (None, Some(_)) => {
-                    let _own = self.guard(rel)?;
-                    let bytes = sh.read(rel)?;
-                    write(lr, &a, &bytes)?;
-                    here.insert(rel.clone(), bytes.len() as u64);
-                    report.pulled.push(rel.clone());
-                }
-                (Some(x), Some(y)) if x != y => {
-                    let (mine, theirs) = (read(&a)?, sh.read(rel)?);
-                    if mine.starts_with(&theirs) {
-                        if push {
-                            if sh.fresh(rel) {
-                                report.waiting += 1;
-                            } else {
-                                sh.write(rel, &mine)?;
-                                there.insert(rel.clone(), mine.len() as u64);
-                                report.pushed.push(rel.clone());
-                            }
-                        }
-                    } else if theirs.starts_with(&mine) {
-                        let _own = self.guard(rel)?;
-                        write(lr, &a, &theirs)?;
-                        here.insert(rel.clone(), theirs.len() as u64);
-                        report.pulled.push(rel.clone());
-                    } else {
-                        // Two different contents under one name: keep both, on both sides.
-                        let theirs_here = self.data.join(beside(rel, &theirs));
-                        if !theirs_here.exists() {
-                            let _own = self.guard(rel)?;
-                            write(lr, &theirs_here, &theirs)?;
-                        }
-                        let mine_there = beside(rel, &mine);
-                        if push && !sh.exists(&mine_there) {
-                            sh.write(&mine_there, &mine)?;
-                        }
-                        report.diverged.push(rel.clone());
-                    }
-                }
-                _ => {}
+            // Nothing to do: as long on both sides (files are immutable), or
+            // ours only and nothing is pushed.
+            if lens.0 == lens.1 || (lens.1.is_none() && !push) {
+                continue;
             }
+            let done = self.copy_one(rel, lens, push, &mut sides, report);
+            fails.file(rel, done)?;
         }
         if !cover.is_empty() {
-            self.remove_covered(&cover, &here, &there, push, &mut report)?;
+            self.remove_covered(&cover, &sides, push, &mut fails, report)?;
         }
-        Ok(report)
+        fails.end()
     }
 
-    /// Whether the copy of `pack` on one side is whole and holds what it lists.
+    /// One row of the table of §6, for the file `rel` whose lengths here and
+    /// there are `lens`.
+    fn copy_one(
+        &self,
+        rel: &Path,
+        lens: (Option<u64>, Option<u64>),
+        push: bool,
+        sides: &mut Sides,
+        report: &mut Report,
+    ) -> crate::Result<()> {
+        let (lr, sh) = (self.data.as_path(), self.shared.as_ref());
+        let a = self.data.join(rel);
+        match lens {
+            (Some(n), None) if push => {
+                sh.write(rel, &read(&a)?)?;
+                sides.there.insert(rel.to_path_buf(), n);
+                report.pushed.push(rel.to_path_buf());
+            }
+            (None, Some(_)) => {
+                // Read first: the journal lock is never held while the shared side talks.
+                let bytes = sh.read(rel)?;
+                let _own = self.guard(rel)?;
+                write(lr, &a, &bytes)?;
+                sides.here.insert(rel.to_path_buf(), bytes.len() as u64);
+                report.pulled.push(rel.to_path_buf());
+            }
+            (Some(x), Some(y)) if x != y => {
+                let (mine, theirs) = (read(&a)?, sh.read(rel)?);
+                if mine.starts_with(&theirs) {
+                    if push {
+                        if sh.fresh(rel) {
+                            report.waiting += 1;
+                        } else {
+                            sh.write(rel, &mine)?;
+                            sides.there.insert(rel.to_path_buf(), mine.len() as u64);
+                            report.pushed.push(rel.to_path_buf());
+                        }
+                    }
+                } else if theirs.starts_with(&mine) {
+                    let _own = self.guard(rel)?;
+                    write(lr, &a, &theirs)?;
+                    sides.here.insert(rel.to_path_buf(), theirs.len() as u64);
+                    report.pulled.push(rel.to_path_buf());
+                } else {
+                    // Two different contents under one name: keep both, on both sides.
+                    let theirs_here = self.data.join(beside(rel, &theirs));
+                    if !theirs_here.exists() {
+                        let _own = self.guard(rel)?;
+                        write(lr, &theirs_here, &theirs)?;
+                    }
+                    let mine_there = beside(rel, &mine);
+                    if push && !sh.exists(&mine_there) {
+                        sh.write(&mine_there, &mine)?;
+                    }
+                    report.diverged.push(rel.to_path_buf());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Whether the copy of `pack` on one side is whole and holds what it
+    /// lists — read again now, whatever was checked before: a removal
+    /// depends on it.
     fn verified_on(
         &self,
         pack: &Path,
@@ -521,73 +563,90 @@ impl Mirror {
     /// Remove the files a pack holds byte for byte, on each side, when that
     /// pack is verified on both sides (two whole copies of its events stay),
     /// each file kept in the attic first and traced (§18, §20). A store that
-    /// cannot remove keeps them.
+    /// cannot remove keeps them: they are not even read.
     fn remove_covered(
         &self,
         cover: &Coverage,
-        here: &BTreeMap<PathBuf, u64>,
-        there: &BTreeMap<PathBuf, u64>,
+        sides: &Sides,
         push: bool,
+        fails: &mut Fails,
+        report: &mut Report,
+    ) -> crate::Result<()> {
+        let there_too = push && self.shared.can_remove();
+        let mut memo = BTreeMap::new();
+        let rels: BTreeSet<&PathBuf> = sides.here.keys().chain(sides.there.keys()).collect();
+        for rel in rels {
+            for here in [true, false] {
+                let len = if here {
+                    sides.here.get(rel)
+                } else {
+                    sides.there.get(rel)
+                };
+                if !len.is_some_and(|n| cover.listed(rel, *n))
+                    || (!here && !there_too)
+                    || fails.failed(rel)
+                {
+                    continue;
+                }
+                let done = self.remove_one(cover, rel, here, sides, &mut memo, report);
+                fails.file(rel, done)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove the covered file `rel` from one side, if a pack holding its
+    /// bytes is verified on both.
+    fn remove_one(
+        &self,
+        cover: &Coverage,
+        rel: &Path,
+        here: bool,
+        sides: &Sides,
+        memo: &mut BTreeMap<(PathBuf, bool), bool>,
         report: &mut Report,
     ) -> crate::Result<()> {
         let sh = self.shared.as_ref();
-        let safe = self.the_safe();
-        let mut memo = BTreeMap::new();
-        let mut trace = Vec::new();
-        let mut rels: Vec<&PathBuf> = here.keys().chain(there.keys()).collect();
-        rels.sort();
-        rels.dedup();
-        for rel in rels {
-            for side_here in [true, false] {
-                let len = if side_here {
-                    here.get(rel)
-                } else {
-                    there.get(rel)
-                };
-                if !len.is_some_and(|n| cover.listed(rel, *n)) || (!side_here && !push) {
-                    continue;
-                }
-                let bytes = if side_here {
-                    read(&self.data.join(rel))?
-                } else {
-                    sh.read(rel)?
-                };
-                let Some(pack) = cover.holding(rel, &bytes).into_iter().find(|p| {
-                    here.contains_key(*p)
-                        && there.contains_key(*p)
-                        && self.verified_on(p, true, &mut memo)
-                        && self.verified_on(p, false, &mut memo)
-                }) else {
-                    continue;
-                };
-                safe.keep(rel, &bytes)?;
-                let removed = if side_here {
-                    let _own = self.guard(rel)?;
-                    std::fs::remove_file(self.data.join(rel)).is_ok()
-                } else {
-                    sh.remove(rel).is_ok()
-                };
-                if removed {
-                    let action = if side_here {
-                        "removed"
-                    } else {
-                        "removed_there"
-                    };
-                    trace.push(
-                        Trace::new(&self.via, action, &files::rel_text(rel))
-                            .bytes(&bytes)
-                            .note(files::rel_text(pack)),
-                    );
-                    if side_here {
-                        &mut report.removed
-                    } else {
-                        &mut report.removed_there
-                    }
-                    .push(rel.clone());
-                }
+        // Another device may have removed it there since the listing: then
+        // there is nothing left to do, and nothing wrong.
+        let gone = || sh.reachable().is_ok() && !sh.exists(rel);
+        let bytes = if here {
+            read(&self.data.join(rel))?
+        } else {
+            match sh.read(rel) {
+                Ok(bytes) => bytes,
+                Err(_) if gone() => return Ok(()),
+                Err(e) => return Err(e),
             }
-        }
-        safe.trace(&trace);
+        };
+        let Some(pack) = cover.holding(rel, &bytes).into_iter().find(|p| {
+            sides.here.contains_key(*p)
+                && sides.there.contains_key(*p)
+                && self.verified_on(p, true, memo)
+                && self.verified_on(p, false, memo)
+        }) else {
+            return Ok(());
+        };
+        let safe = self.the_safe();
+        safe.keep(rel, &bytes)?;
+        let (action, list) = if here {
+            let _own = self.guard(rel)?;
+            if std::fs::remove_file(self.data.join(rel)).is_err() {
+                return Ok(());
+            }
+            ("removed", &mut report.removed)
+        } else {
+            match sh.remove(rel) {
+                Ok(()) => {}
+                Err(_) if gone() => return Ok(()),
+                Err(e) => return Err(e),
+            }
+            ("removed_there", &mut report.removed_there)
+        };
+        safe.trace(&[Trace::new(&self.via, action, &files::rel_text(rel))
+            .bytes(&bytes)
+            .note(files::rel_text(pack))]);
+        list.push(rel.to_path_buf());
         Ok(())
     }
 

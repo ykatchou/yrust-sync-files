@@ -35,8 +35,9 @@ pub struct Trace {
     /// What did it: `folder`, `cloud`, `pack`, `restore`…
     pub via: String,
     /// `pulled`, `pushed`, `kept` (two contents, both kept), `removed`,
-    /// `removed_there`, `packed`, `unverified` (a pack that does not hold
-    /// what it lists: nothing removed on its word), `error`.
+    /// `removed_there`, `packed`, `covered` (a file a new pack holds),
+    /// `unverified` (a pack that does not hold what it lists: nothing
+    /// removed on its word), `error`.
     pub action: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub file: String,

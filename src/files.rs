@@ -103,8 +103,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Atomically replace `path` with `bytes`, in a folder that must exist
-/// (never created here): a temporary name unique to this write, fsync,
-/// rename, then the length written is checked (§8).
+/// (never created here): a temporary name unique to this write, fsync, the
+/// length written checked, then the rename (§8).
 pub fn write_atomic_in(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = path

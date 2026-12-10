@@ -5,12 +5,16 @@
 mod common;
 
 use common::*;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
-use sync_files::{Compare, DirLock, Error, Mirror, Own, Report, beside};
+use std::time::{Duration, SystemTime};
+use sync_files::{
+    Compare, DirLock, Error, Journal, Mirror, Own, Policy, Report, Safe, Shared, beside,
+};
 
 // ---------- Meeting and converging ----------
 
@@ -792,9 +796,14 @@ fn a_failed_write_is_retried_by_the_next_sync() {
     mem.faults().fail_writes = 2;
     assert!(m.sync().is_err());
     assert!(m.status().error.is_some());
-    assert!(m.sync().is_err());
+    assert_eq!(
+        mem.names().len(),
+        1,
+        "the two refused files are skipped, the third still travels"
+    );
     let r = m.sync().unwrap();
-    assert_eq!(r.pushed.len(), 3);
+    assert_eq!(r.pushed.len(), 2);
+    assert!(m.status().error.is_none());
     assert_eq!(mem.names(), names(&a));
 }
 
@@ -834,4 +843,245 @@ fn a_store_still_writing_is_waited_for() {
     mem.faults().fresh = false;
     assert_eq!(m.sync().unwrap().pushed, vec![rel.clone()]);
     assert_eq!(mem.get(&rel).unwrap(), full);
+}
+
+// ---------- What a sync did is traced, whatever happens next ----------
+
+/// A shared store that watches the journal lock while it is read, and can
+/// refuse to read one file.
+struct Probe {
+    mem: Arc<Mem>,
+    lock_dir: PathBuf,
+    held_during_read: AtomicBool,
+    fail_read: Option<PathBuf>,
+}
+
+impl Probe {
+    fn new(mem: &Arc<Mem>, lock_dir: &Path, fail_read: Option<PathBuf>) -> Arc<Self> {
+        Arc::new(Self {
+            mem: mem.clone(),
+            lock_dir: lock_dir.to_path_buf(),
+            held_during_read: AtomicBool::new(false),
+            fail_read,
+        })
+    }
+}
+
+impl Shared for Probe {
+    fn describe(&self) -> String {
+        self.mem.describe()
+    }
+    fn reachable(&self) -> sync_files::Result<()> {
+        self.mem.reachable()
+    }
+    fn files(&self) -> sync_files::Result<BTreeMap<PathBuf, u64>> {
+        self.mem.files()
+    }
+    fn read(&self, rel: &Path) -> sync_files::Result<Vec<u8>> {
+        if DirLock::try_exclusive(&self.lock_dir, "journal.lock")
+            .unwrap()
+            .is_none()
+        {
+            self.held_during_read.store(true, Ordering::Relaxed);
+        }
+        if self.fail_read.as_deref() == Some(rel) {
+            return Err("read refused".into());
+        }
+        self.mem.read(rel)
+    }
+    fn write(&self, rel: &Path, bytes: &[u8]) -> sync_files::Result<()> {
+        self.mem.write(rel, bytes)
+    }
+    fn exists(&self, rel: &Path) -> bool {
+        self.mem.exists(rel)
+    }
+    fn fresh(&self, rel: &Path) -> bool {
+        self.mem.fresh(rel)
+    }
+    fn can_remove(&self) -> bool {
+        true
+    }
+    fn remove(&self, rel: &Path) -> sync_files::Result<()> {
+        self.mem.remove(rel)
+    }
+}
+
+fn traced(safe: &Safe, action: &str) -> usize {
+    safe.read_trace()
+        .iter()
+        .filter(|t| t.action == action)
+        .count()
+}
+
+#[test]
+fn a_file_pulled_by_a_sync_that_then_fails_is_traced() {
+    let root = tmp("failtrace");
+    let mem = Arc::new(Mem::default());
+    let b = root.join("b");
+    let m = Mirror::with_shared(mem.clone(), &b).own(Own::new("b", &b, "journal.lock"));
+    // `a`'s file waits there and sorts before the one of `b` to push.
+    let theirs = rel_of("a", 1);
+    mem.set(&theirs, b"{\"from\":\"a\"}\n");
+    write_event(&b, "b", 1, "{\"from\":\"b\"}");
+    mem.faults().fail_writes = 1;
+    assert!(m.sync().is_err());
+    assert!(b.join(&theirs).exists(), "the pull really happened");
+    let trace = m.the_safe().read_trace();
+    let pulled: Vec<&str> = trace
+        .iter()
+        .filter(|t| t.action == "pulled")
+        .map(|t| t.file.as_str())
+        .collect();
+    assert_eq!(pulled, vec![theirs.to_str().unwrap()]);
+    let s = m.status();
+    assert!(s.error.is_some() && s.last_sync.is_none());
+    assert_eq!((s.pulled, s.pushed), (0, 0));
+}
+
+#[test]
+fn pull_own_traces_what_it_pulled() {
+    let root = tmp("pullowntrace");
+    let mem = Arc::new(Mem::default());
+    let a = root.join("a");
+    let m = Mirror::with_shared(mem.clone(), &a).own(Own::new("a", &a, "journal.lock"));
+    let rel = rel_of("a", 1);
+    mem.set(&rel, b"{\"from\":\"a\"}\n");
+    let r = m.pull_own().unwrap().unwrap();
+    assert_eq!(r.pulled, vec![rel.clone()]);
+    let trace = m.the_safe().read_trace();
+    assert_eq!(trace.len(), 1);
+    assert_eq!(trace[0].action, "pulled");
+    assert_eq!(trace[0].file, rel.to_str().unwrap());
+    assert!(m.status().last_sync.is_none(), "still no status");
+}
+
+#[test]
+fn the_journal_lock_is_free_while_the_shared_side_is_read() {
+    let root = tmp("lockfree");
+    let mem = Arc::new(Mem::default());
+    let a = root.join("a");
+    fs::create_dir_all(&a).unwrap();
+    let rel = rel_of("a", 1);
+    mem.set(&rel, b"{\"from\":\"a\"}\n");
+    let probe = Probe::new(&mem, &a, None);
+    let m = Mirror::with_shared(probe.clone(), &a).own(Own::new("a", &a, "journal.lock"));
+    assert_eq!(m.sync().unwrap().pulled, vec![rel.clone()]);
+    assert!(a.join(&rel).exists());
+    assert!(
+        !probe.held_during_read.load(Ordering::Relaxed),
+        "the app's writes never wait for the shared side"
+    );
+}
+
+#[test]
+fn a_removal_done_before_a_failure_is_traced() {
+    let root = tmp("removetrace");
+    let mem = Arc::new(Mem::default());
+    let (data, local) = (root.join("a"), root.join("a.local"));
+    fs::create_dir_all(&data).unwrap();
+    let journal = Journal::new(&data, &local);
+    for _ in 0..4 {
+        journal
+            .append("a", 1, |seq, _| {
+                Ok((
+                    format!("{{\"id\":\"e-a-{seq}\",\"device\":\"a\",\"seq\":{seq}}}\n"),
+                    (),
+                ))
+            })
+            .unwrap();
+    }
+    let mirror = |shared: Arc<dyn Shared>| {
+        Mirror::with_shared(shared, &data)
+            .state_dir(&local)
+            .own(journal.own("a"))
+    };
+    mirror(mem.clone()).sync().unwrap();
+    let covered = names(&data);
+    assert!(covered.len() >= 3, "{covered:?}");
+    let eager = Policy {
+        min_age: Duration::ZERO,
+        ..Policy::default()
+    };
+    let packed = journal
+        .pack_at("a", &eager, SystemTime::now() + Duration::from_secs(86_400))
+        .unwrap();
+    assert_eq!(packed.len(), 1);
+    // Not the first covered file in path order.
+    let broken = covered[1].clone();
+    let probe = Probe::new(&mem, &local, Some(broken));
+    let m = mirror(probe);
+    assert!(m.sync().is_err());
+    let gone_here = covered.iter().filter(|p| !data.join(p).exists()).count();
+    let gone_there = covered.iter().filter(|p| !mem.exists(p)).count();
+    assert!(gone_here >= 1 && gone_there >= 1);
+    let safe = m.the_safe();
+    assert_eq!(traced(&safe, "removed"), gone_here);
+    assert_eq!(traced(&safe, "removed_there"), gone_there);
+}
+
+// ---------- A file that fails does not keep the others from travelling ----------
+
+#[test]
+fn one_file_that_cannot_be_read_does_not_stop_the_others() {
+    let root = tmp("onebad");
+    let mem = Arc::new(Mem::default());
+    let b = root.join("b");
+    // Two files of `a` wait there — the first one cannot be read — and `b`
+    // has one to push, which sorts after both.
+    let (bad, good) = (rel_of("a", 1), rel_of("a", 2));
+    mem.set(&bad, b"{\"n\":1}\n");
+    mem.set(&good, b"{\"n\":2}\n");
+    let mine = write_event(&b, "b", 1, "{\"from\":\"b\"}");
+    let probe = Probe::new(&mem, &b, Some(bad.clone()));
+    let m = Mirror::with_shared(probe, &b).own(Own::new("b", &b, "journal.lock"));
+    assert_eq!(m.sync().unwrap_err(), "read refused");
+    assert!(!b.join(&bad).exists());
+    assert!(b.join(&good).exists(), "the next file was still pulled");
+    assert!(mem.exists(&mine), "and ours still pushed");
+    let s = m.status();
+    assert_eq!(s.error.as_deref(), Some("read refused"));
+    assert!(s.last_sync.is_none(), "a sync that skipped a file failed");
+    assert_eq!(traced(&m.the_safe(), "pulled"), 1);
+    assert_eq!(traced(&m.the_safe(), "pushed"), 1);
+    // Once the file reads again, the next sync brings it.
+    let m = Mirror::with_shared(mem.clone(), &b).own(Own::new("b", &b, "journal.lock"));
+    assert_eq!(m.sync().unwrap().pulled, vec![bad.clone()]);
+    assert!(m.status().error.is_none());
+    assert_eq!(mem.names(), names(&b));
+}
+
+#[test]
+fn three_failures_in_a_row_stop_the_sync() {
+    let root = tmp("threebad");
+    let mem = Arc::new(Mem::default());
+    let a = root.join("a");
+    let m = Mirror::with_shared(mem.clone(), &a);
+    for seq in 1..=6 {
+        write_event(&a, "mac", seq, "{}");
+    }
+    mem.faults().fail_writes = 100;
+    assert_eq!(m.sync().unwrap_err(), "write refused");
+    assert_eq!(
+        mem.faults().fail_writes,
+        97,
+        "the store is likely gone: the other files are not even tried"
+    );
+    // A failure here and there never adds up to three in a row.
+    mem.faults().fail_writes = 0;
+    assert_eq!(m.sync().unwrap().pushed.len(), 6);
+}
+
+#[test]
+fn a_bad_pack_there_does_not_stop_the_files() {
+    let root = tmp("badpack");
+    let mem = Arc::new(Mem::default());
+    let b = root.join("b");
+    let pack = PathBuf::from("journal/a/pack-000002-0badc0de.jsonl");
+    mem.set(&pack, b"whatever");
+    let file = rel_of("a", 3);
+    mem.set(&file, b"{}\n");
+    let probe = Probe::new(&mem, &b, Some(pack.clone()));
+    let m = Mirror::with_shared(probe, &b);
+    assert_eq!(m.sync().unwrap_err(), "read refused");
+    assert_eq!(names(&b), vec![file], "read once, skipped, the rest pulled");
 }

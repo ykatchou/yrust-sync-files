@@ -81,16 +81,21 @@ impl Dev {
     fn pack_at(&self, now: SystemTime) -> Vec<PathBuf> {
         self.journal().pack_at(&self.name, &eager(), now).unwrap()
     }
-    /// A batch file of `day` (`YYYYMMDD`) holding the event `seq`.
+    /// A batch file of `day` (`YYYYMMDD`) holding the event `seq`, written
+    /// that day: a pack made "as if it were" a later day finds it old
+    /// enough, whatever today's date is.
     fn put(&self, day: &str, seq: u64) {
         let dir = self.data.join("journal").join(&self.name);
         fs::create_dir_all(&dir).unwrap();
         let line = json!({"id": format!("e-{}-{seq}", self.name), "device": self.name, "seq": seq});
-        fs::write(
-            dir.join(format!("{day}T120000000Z-{seq:06}.jsonl")),
-            format!("{line}\n"),
-        )
-        .unwrap();
+        let path = dir.join(format!("{day}T120000000Z-{seq:06}.jsonl"));
+        fs::write(&path, format!("{line}\n")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(at(day))
+            .unwrap();
     }
     fn plain(&self) -> usize {
         names(&self.data)
@@ -200,7 +205,7 @@ fn listed(p: &Path) -> Vec<String> {
 }
 
 #[test]
-fn one_pack_per_past_day_for_thirty_days_then_one_per_month() {
+fn one_pack_per_past_day_then_one_per_month_once_it_is_thirty_days_old() {
     let root = tmp("pdays");
     let drive = drive(&root);
     let a = Dev::new(&root, "a");
@@ -212,7 +217,7 @@ fn one_pack_per_past_day_for_thirty_days_then_one_per_month() {
         seq += 1;
         a.put(day, seq);
     }
-    // On December 9: Nov 8 is more than 30 days old, Nov 9 is not.
+    // On December 9, October is over for more than 30 days; November is not.
     let mut made: Vec<Vec<String>> = a
         .pack_at(at("20261209"))
         .iter()
@@ -226,12 +231,16 @@ fn one_pack_per_past_day_for_thirty_days_then_one_per_month() {
             vec!["20261108".to_string(), "20261108".into()],
             vec!["20261109".to_string(), "20261109".into(), "20261109".into()],
         ],
-        "October in one pack (its lone Oct 5 file with it), November 8 in November's, November 9 in its day's; November 10 alone stays"
+        "October in one pack (its lone Oct 5 file with it), November 8 and 9 in their day's; November 10 alone stays"
     );
     a.mirror(&drive).sync().unwrap();
     assert_eq!(a.plain(), 1, "Nov 10, alone in its day");
-    // Three days later November 9 and 10 join November's pack.
-    let made = a.pack_at(at("20261212"));
+    // November's days wait, however old each one gets, until the month has
+    // been over for more than 30 days…
+    assert!(a.pack_at(at("20261212")).is_empty());
+    assert!(a.pack_at(at("20261230")).is_empty());
+    // … then go into November's pack, all at once.
+    let made = a.pack_at(at("20261231"));
     assert_eq!(made.len(), 1);
     assert_eq!(
         listed(&made[0]),
@@ -247,7 +256,7 @@ fn one_pack_per_past_day_for_thirty_days_then_one_per_month() {
     left.sort();
     assert_eq!(left.len(), 2, "October's pack, November's pack: {left:?}");
     assert_eq!(a.ids().len(), 9, "every event still read");
-    assert!(a.pack_at(at("20261212")).is_empty(), "nothing more to do");
+    assert!(a.pack_at(at("20261231")).is_empty(), "nothing more to do");
 }
 
 #[test]
@@ -278,8 +287,10 @@ fn an_older_pack_of_several_days_waits_for_its_month() {
     );
     assert_eq!(listed(&made[0]), ["20261204", "20261204"]);
     a.mirror(&drive).sync().unwrap();
-    // In January, December goes into one pack, the old one with it.
-    let made = a.pack_at(at("20270110"));
+    // Once December has been over for 30 days, it goes into one pack, the
+    // old one with it.
+    assert!(a.pack_at(at("20270110")).is_empty());
+    let made = a.pack_at(at("20270201"));
     assert_eq!(made.len(), 1);
     assert_eq!(listed(&made[0]).len(), 6);
     a.mirror(&drive).sync().unwrap();
@@ -446,10 +457,17 @@ fn a_store_that_cannot_remove_keeps_its_files() {
     );
     assert!(r.removed_there.is_empty());
     assert_eq!(mem.names().len(), 5);
-    // Not copied back: the pack carries them.
+    // Not copied back: the pack carries them — nor read, sync after sync,
+    // for a removal the store cannot make.
+    let reads = mem.reads.load(std::sync::atomic::Ordering::Relaxed);
     let r = m.sync().unwrap();
     assert!(!r.changed(), "{r:?}");
     assert_eq!(a.plain(), 0);
+    assert_eq!(
+        mem.reads.load(std::sync::atomic::Ordering::Relaxed),
+        reads,
+        "a sync with nothing new reads nothing there"
+    );
 }
 
 #[test]
@@ -643,3 +661,191 @@ fn a_damaged_pack_in_the_cloud_removes_nothing() {
 }
 
 use sync_files::Remote;
+
+// ---------- A month's pack is made once ----------
+
+#[test]
+fn a_months_pack_is_made_once() {
+    let root = tmp("ponce");
+    let drive = drive(&root);
+    let a = Dev::new(&root, "a");
+    let day = |n: u64| {
+        (chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap() + chrono::Days::new(n))
+            .format("%Y%m%d")
+            .to_string()
+    };
+    // Two writes a day through November; a pack and a sync every day until
+    // January 5.
+    let mut seq = 0;
+    for n in 0..66 {
+        if n < 30 {
+            for _ in 0..2 {
+                seq += 1;
+                a.put(&day(n), seq);
+            }
+        }
+        a.pack_at(at(&day(n)));
+        a.mirror(&drive).sync().unwrap();
+    }
+    assert_eq!(
+        actions(&a.safe(), "packed").len(),
+        31,
+        "one pack per day, then November's — not November's again every day"
+    );
+    assert_eq!(names(&a.data).len(), 1, "November's pack");
+    assert_eq!(names(&drive), names(&a.data));
+    assert_eq!(a.ids().len(), 60);
+    assert_eq!(
+        a.safe().kept().len(),
+        90,
+        "the attic: each file and each day's pack, once"
+    );
+}
+
+// ---------- A pack covers its own folder only ----------
+
+#[test]
+fn a_pack_covers_only_the_files_of_its_own_folder() {
+    let root = tmp("pforeign");
+    let drive = drive(&root);
+    let (a, b) = (Dev::new(&root, "a"), Dev::new(&root, "b"));
+    b.write(3);
+    b.mirror(&drive).sync().unwrap();
+    a.mirror(&drive).sync().unwrap();
+    // A pack in `a`'s folder that lists `b`'s files, whole and verified.
+    let sources: Vec<(PathBuf, Vec<u8>)> = names(&b.data)
+        .into_iter()
+        .map(|r| (r.clone(), fs::read(b.data.join(&r)).unwrap()))
+        .collect();
+    let (name, bytes) = pack::build("a", 3, &sources);
+    let rel = PathBuf::from("journal/a").join(&name);
+    put(&a.data, &rel, &bytes);
+    let mut cover = Coverage::default();
+    assert!(cover.add(&rel, &bytes), "verified");
+    for (r, bytes) in &sources {
+        assert!(!cover.listed(r, bytes.len() as u64));
+        assert!(cover.holding(r, bytes).is_empty());
+    }
+    // It travels like any file and removes nothing, anywhere.
+    for _ in 0..2 {
+        let r = a.mirror(&drive).sync().unwrap();
+        assert!(r.removed.is_empty() && r.removed_there.is_empty(), "{r:?}");
+        let r = b.mirror(&drive).sync().unwrap();
+        assert!(r.removed.is_empty() && r.removed_there.is_empty(), "{r:?}");
+    }
+    assert_eq!(b.plain(), 3);
+    assert_eq!(
+        b.journal().last_seq("b"),
+        3,
+        "b still numbers after its own"
+    );
+    assert!(b.safe().kept().is_empty() && a.safe().kept().is_empty());
+    // Nor does it supersede b's own pack of the same files.
+    let own = b.pack().unwrap();
+    let own_rel = own.strip_prefix(&b.data).unwrap().to_path_buf();
+    let own_bytes = fs::read(&own).unwrap();
+    let mut cover = Coverage::default();
+    cover.add(&rel, &bytes);
+    cover.add(&own_rel, &own_bytes);
+    assert!(cover.holding(&own_rel, &own_bytes).is_empty());
+    assert!(cover.holding(&rel, &bytes).is_empty());
+    assert!(!cover.holding(&sources[0].0, &sources[0].1).is_empty());
+}
+
+// ---------- A pack is checked once ----------
+
+#[test]
+fn a_pack_is_checked_once_while_it_keeps_its_length_and_time() {
+    let root = tmp("pmemo");
+    let a = Dev::new(&root, "a");
+    a.write(3);
+    let p = a.pack().unwrap();
+    let good = fs::read(&p).unwrap();
+    let mut bad = good.clone();
+    let n = bad.len();
+    bad[n - 5] ^= 0x20;
+    let set_time = |t: SystemTime| {
+        fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(t)
+            .unwrap()
+    };
+    let verified = |p: &Path| matches!(pack::check_file(p).unwrap(), pack::Check::Verified(_));
+    // Just written: checked every time (its time may not tell a change yet).
+    assert!(verified(&p));
+    fs::write(&p, &bad).unwrap();
+    assert_eq!(pack::check_file(&p).unwrap(), pack::Check::Damaged);
+    fs::write(&p, &good).unwrap();
+    // Settled: read and hashed once, remembered by length and time.
+    let then = SystemTime::now() - Duration::from_secs(600);
+    set_time(then);
+    assert!(verified(&p));
+    fs::write(&p, &bad).unwrap();
+    set_time(then);
+    assert!(verified(&p), "not read again");
+    // Any change of its time or length has it read again.
+    set_time(then + Duration::from_secs(1));
+    assert_eq!(pack::check_file(&p).unwrap(), pack::Check::Damaged);
+    fs::write(&p, &good[..n - 1]).unwrap();
+    set_time(then);
+    assert_eq!(pack::check_file(&p).unwrap(), pack::Check::Partial);
+    assert!(pack::check_file(&root.join("none.jsonl")).is_err());
+}
+
+#[test]
+fn a_remembered_check_never_removes_anything() {
+    let root = tmp("pmemosafe");
+    let drive = drive(&root);
+    let a = Dev::new(&root, "a");
+    a.write(4);
+    a.mirror(&drive).sync().unwrap();
+    let p = a.pack().unwrap();
+    let rel = p.strip_prefix(&a.data).unwrap().to_path_buf();
+    // The pack is settled and checked (remembered as verified)…
+    let then = SystemTime::now() - Duration::from_secs(600);
+    let set_time = |t: SystemTime| {
+        fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(t)
+            .unwrap()
+    };
+    set_time(then);
+    assert!(matches!(
+        pack::check_file(&p).unwrap(),
+        pack::Check::Verified(_)
+    ));
+    // … then damaged without a trace, here and (copied as it is) there.
+    let mut bad = fs::read(&p).unwrap();
+    let n = bad.len();
+    bad[n - 5] ^= 0x20;
+    fs::write(&p, &bad).unwrap();
+    set_time(then);
+    put(&drive, &rel, &bad);
+    let r = a.mirror(&drive).sync().unwrap();
+    assert!(r.removed.is_empty() && r.removed_there.is_empty(), "{r:?}");
+    assert_eq!(a.plain(), 4, "a removal reads the pack again");
+    assert!(a.safe().kept().is_empty());
+}
+
+// ---------- The journal's safe ----------
+
+#[test]
+fn packs_are_traced_in_the_journals_safe() {
+    let root = tmp("psafe");
+    let a = Dev::new(&root, "a");
+    a.write(3);
+    let safe = Safe::new(root.join("elsewhere"));
+    let made = a
+        .journal()
+        .safe(safe.clone())
+        .pack_at("a", &eager(), tomorrow())
+        .unwrap();
+    assert_eq!(made.len(), 1);
+    assert_eq!(actions(&safe, "packed").len(), 1);
+    assert_eq!(actions(&safe, "covered").len(), 3);
+    assert!(a.safe().read_trace().is_empty(), "not beside the lock");
+}

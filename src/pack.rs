@@ -14,10 +14,12 @@
 //! holds every file it lists, byte for byte. Nothing is ever removed on the
 //! word of a pack that is not verified.
 //!
-//! A file is **covered** when a verified pack lists its name, length and
-//! hash; a pack is covered (*superseded*) when another verified pack lists
-//! every file it lists (a merge), the larger one — or, both listing the same,
-//! the one with the greater name. A sync does not copy covered files (the
+//! A file is **covered** when a verified pack of its own folder
+//! (`journal/<device>/`) lists its name, length and hash — an entry naming a
+//! file of another folder covers nothing; a pack is covered (*superseded*)
+//! when another verified pack of its folder lists every file it lists (a
+//! merge), the larger one — or, both listing the same, the one with the
+//! greater name. A sync does not copy covered files (the
 //! pack carries them), and removes a covered file from a side only when the
 //! covering pack is verified on *both* sides — two whole copies of its events
 //! remain — after keeping it in the device's attic ([`crate::safe`]).
@@ -28,6 +30,8 @@ use crate::files::{self, JOURNAL_DIR, hash64};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 /// A file a pack holds: path relative to the root, length, FNV-1a 64 hash,
 /// offset in the body.
@@ -75,15 +79,94 @@ pub fn manifest(bytes: &[u8]) -> Option<(Manifest, usize)> {
 /// byte; `None` otherwise (incomplete, damaged, not a pack).
 pub fn verify(bytes: &[u8]) -> Option<Manifest> {
     let (m, start) = manifest(bytes)?;
-    if start as u64 + m.len != bytes.len() as u64 {
+    // The numbers of a manifest are untrusted: none may overflow.
+    let end = usize::try_from(m.len)
+        .ok()
+        .and_then(|len| start.checked_add(len));
+    if end != Some(bytes.len()) {
         return None;
     }
     let body = &bytes[start..];
     let ok = m.files.iter().all(|(_, len, hash, off)| {
-        let (a, b) = (*off as usize, (*off + *len) as usize);
-        b <= body.len() && a <= b && hash64(&body[a..b]) == *hash
+        let span = off
+            .checked_add(*len)
+            .and_then(|e| Some((usize::try_from(*off).ok()?, usize::try_from(e).ok()?)));
+        span.is_some_and(|(a, b)| b <= body.len() && hash64(&body[a..b]) == *hash)
     });
     ok.then_some(m)
+}
+
+/// What a copy of a pack is worth.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Check {
+    /// Whole, and holding every file it lists ([`verify`]).
+    Verified(Arc<Manifest>),
+    /// As long as its manifest says, but not holding what it lists.
+    Damaged,
+    /// Not a pack, or not whole (being written, cut short).
+    Partial,
+}
+
+/// Check the bytes of a pack's copy.
+pub fn check(bytes: &[u8]) -> Check {
+    if let Some(m) = verify(bytes) {
+        return Check::Verified(Arc::new(m));
+    }
+    let whole = manifest(bytes)
+        .is_some_and(|(m, at)| (at as u64).checked_add(m.len) == Some(bytes.len() as u64));
+    if whole {
+        Check::Damaged
+    } else {
+        Check::Partial
+    }
+}
+
+/// A file changed less than this ago is checked again each time: its length
+/// and time may not tell yet that it changed.
+const SETTLED: Duration = Duration::from_secs(2);
+/// The checks remembered at most (then forgotten, and made again).
+const MEMO_MAX: usize = 4096;
+
+type Stamp = (u64, SystemTime);
+
+/// The checks made in this process: path → (length, time of the file, check).
+static MEMO: Mutex<BTreeMap<PathBuf, (Stamp, Check)>> = Mutex::new(BTreeMap::new());
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// [`check`] a pack of the device's own data folder. A pack is read and
+/// hashed once per process: the check is remembered for as long as the
+/// file keeps its length and time (a pack is written whole, once), so a sync
+/// every few seconds does not read every pack every time. Never used to
+/// remove anything: a removal reads the pack again, on both sides (§18).
+pub fn check_file(path: &Path) -> crate::Result<Check> {
+    let before = stamp(path);
+    if let Some(at) = before
+        && let Ok(memo) = MEMO.lock()
+        && let Some((was, c)) = memo.get(path)
+        && *was == at
+    {
+        return Ok(c.clone());
+    }
+    let bytes = files::read(path)?;
+    let c = check(&bytes);
+    if let Some(at) = before
+        && stamp(path) == before
+        && at.0 == bytes.len() as u64
+        && SystemTime::now()
+            .duration_since(at.1)
+            .is_ok_and(|age| age >= SETTLED)
+        && let Ok(mut memo) = MEMO.lock()
+    {
+        if memo.len() >= MEMO_MAX {
+            memo.clear();
+        }
+        memo.insert(path.to_path_buf(), (at, c.clone()));
+    }
+    Ok(c)
 }
 
 /// The bytes of a pack's events (the manifest line left out), or the bytes
@@ -142,9 +225,18 @@ pub struct Coverage {
     packs: BTreeMap<PathBuf, (u64, BTreeSet<Key>)>,
 }
 
-fn keys(m: &Manifest) -> BTreeSet<Key> {
+/// Whether the entry `file` of the pack `pack` is of the pack's own folder:
+/// the only files a pack covers (a device packs its own files; a pack that
+/// covered another folder's could take that device's last `seq` away, §5).
+fn own_entry(pack: &Path, file: &str) -> Option<PathBuf> {
+    crate::remote::safe_rel(file).filter(|f| f.parent() == pack.parent())
+}
+
+/// The files the pack `rel` covers: its entries of its own folder.
+fn keys(rel: &Path, m: &Manifest) -> BTreeSet<Key> {
     m.files
         .iter()
+        .filter(|(r, ..)| own_entry(rel, r).is_some())
         .map(|(r, l, h, _)| (r.clone(), *l, h.clone()))
         .collect()
 }
@@ -154,25 +246,31 @@ impl Coverage {
     /// covers anything. Returns whether it was verified.
     pub fn add(&mut self, rel: &Path, bytes: &[u8]) -> bool {
         let Some(m) = verify(bytes) else { return false };
-        self.packs
-            .insert(rel.to_path_buf(), (bytes.len() as u64, keys(&m)));
-        for (f, len, hash, _) in m.files {
-            if let Some(f) = crate::remote::safe_rel(&f) {
-                self.covers
-                    .entry(f)
-                    .or_default()
-                    .push((len, hash, rel.to_path_buf()));
-            }
-        }
+        self.add_verified(rel, bytes.len() as u64, &m);
         true
     }
 
-    /// The verified packs of a folder.
+    /// Add the pack `rel`, `len` bytes long, whose manifest `m` was verified.
+    pub fn add_verified(&mut self, rel: &Path, len: u64, m: &Manifest) {
+        self.packs.insert(rel.to_path_buf(), (len, keys(rel, m)));
+        for (f, len, hash, _) in &m.files {
+            if let Some(f) = own_entry(rel, f) {
+                self.covers
+                    .entry(f)
+                    .or_default()
+                    .push((*len, hash.clone(), rel.to_path_buf()));
+            }
+        }
+    }
+
+    /// The verified packs of a folder (each checked once: [`check_file`]).
     pub fn of_folder(root: &Path) -> Self {
         let mut c = Self::default();
-        for rel in files::files(root, None).into_keys().filter(|r| is_pack(r)) {
-            if let Ok(bytes) = std::fs::read(root.join(&rel)) {
-                c.add(&rel, &bytes);
+        for (rel, len) in files::files(root, None) {
+            if is_pack(&rel)
+                && let Ok(Check::Verified(m)) = check_file(&root.join(&rel))
+            {
+                c.add_verified(&rel, len, &m);
             }
         }
         c
@@ -182,14 +280,19 @@ impl Coverage {
         self.covers.is_empty()
     }
 
-    /// The verified packs that hold every file of a pack listing `listed`
-    /// (other than `rel` itself): larger, or as large with a greater name —
-    /// so two packs never supersede each other.
+    /// The verified packs of the folder of `rel` that hold every file of a
+    /// pack listing `listed` (other than `rel` itself): larger, or as large
+    /// with a greater name — so two packs never supersede each other. A pack
+    /// covering nothing is superseded by none.
     fn superseding(&self, rel: &Path, listed: &BTreeSet<Key>) -> Vec<&PathBuf> {
+        if listed.is_empty() {
+            return Vec::new();
+        }
         self.packs
             .iter()
             .filter(|(p, (_, k))| {
                 p.as_path() != rel
+                    && p.parent() == rel.parent()
                     && listed.is_subset(k)
                     && (k.len() > listed.len() || p.as_path() > rel)
             })
@@ -210,12 +313,32 @@ impl Coverage {
             .is_some_and(|v| v.iter().any(|(l, _, _)| *l == len))
     }
 
+    /// The verified packs listing `rel` with this length, whatever its bytes
+    /// (for a pack: its superseding packs, when `rel` is one of them).
+    pub fn listing(&self, rel: &Path, len: u64) -> Vec<&PathBuf> {
+        if is_pack(rel) {
+            return match self.packs.get(rel) {
+                Some((n, k)) if *n == len => self.superseding(rel, k),
+                _ => Vec::new(),
+            };
+        }
+        self.covers
+            .get(rel)
+            .map(|v| {
+                v.iter()
+                    .filter(|(l, _, _)| *l == len)
+                    .map(|(_, _, p)| p)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The packs holding exactly `bytes` as `rel` (for a pack: every file
     /// its verified `bytes` list).
     pub fn holding<'a>(&'a self, rel: &Path, bytes: &[u8]) -> Vec<&'a PathBuf> {
         if is_pack(rel) {
             return match verify(bytes) {
-                Some(m) => self.superseding(rel, &keys(&m)),
+                Some(m) => self.superseding(rel, &keys(rel, &m)),
                 None => Vec::new(),
             };
         }

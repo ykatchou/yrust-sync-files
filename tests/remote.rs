@@ -7,8 +7,12 @@ use common::*;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration as Std, SystemTime};
 use sync_files::files::rel_text;
-use sync_files::{Change, Error, Own, Remote, RemoteList, beside, safe_rel, sync_remote};
+use sync_files::{
+    Change, Error, Journal, Own, Policy, Remote, RemoteFile, RemoteList, Safe, beside, pack,
+    safe_rel, sync_remote,
+};
 
 fn sync(data: &Path, cloud: &mut FakeCloud, list: &mut RemoteList) -> sync_files::Report {
     sync_remote(data, None, cloud, list, true, &safe_of(data)).unwrap()
@@ -376,7 +380,12 @@ fn a_failed_upload_is_retried_without_duplicates() {
     }
     cloud.faults.fail_writes = 1;
     assert!(sync_remote(&a, None, &mut cloud, &mut la, true, &safe_of(&a)).is_err());
-    assert_eq!(sync(&a, &mut cloud, &mut la).pushed.len(), 3);
+    assert_eq!(
+        cloud.files.len(),
+        2,
+        "the refused one is skipped, the others go up"
+    );
+    assert_eq!(sync(&a, &mut cloud, &mut la).pushed.len(), 1);
     assert_eq!(cloud.files.len(), 3);
     assert_eq!(cloud.rels(), local_rels(&a));
 }
@@ -433,4 +442,324 @@ fn the_remote_list_flattens_into_an_apps_state() {
         (old.list.token.as_deref(), old.list.files.len()),
         (Some("1"), 0)
     );
+}
+
+/// A cloud with faults of its own: deletes refused, reads cut in half,
+/// uploads refused after some.
+struct Odd {
+    inner: FakeCloud,
+    fail_delete: bool,
+    half_reads: bool,
+    creates_left: usize,
+    /// Uploads refused so far.
+    refused: usize,
+}
+
+impl Odd {
+    fn new(inner: FakeCloud) -> Self {
+        Self {
+            inner,
+            fail_delete: false,
+            half_reads: false,
+            creates_left: usize::MAX,
+            refused: 0,
+        }
+    }
+}
+
+impl Remote for Odd {
+    fn can_delete(&self) -> bool {
+        self.inner.can_delete()
+    }
+    fn delete(&mut self, id: &str) -> sync_files::Result<()> {
+        if self.fail_delete {
+            return Err("delete refused".into());
+        }
+        self.inner.delete(id)
+    }
+    fn start_token(&mut self) -> sync_files::Result<String> {
+        self.inner.start_token()
+    }
+    fn list_all(&mut self) -> sync_files::Result<Vec<RemoteFile>> {
+        self.inner.list_all()
+    }
+    fn changes(&mut self, token: &str) -> sync_files::Result<(Vec<Change>, String)> {
+        self.inner.changes(token)
+    }
+    fn read(&mut self, id: &str) -> sync_files::Result<Vec<u8>> {
+        let b = self.inner.read(id)?;
+        Ok(if self.half_reads {
+            b[..b.len() / 2].to_vec()
+        } else {
+            b
+        })
+    }
+    fn create(&mut self, rel: &str, bytes: &[u8]) -> sync_files::Result<RemoteFile> {
+        if self.creates_left == 0 {
+            self.refused += 1;
+            return Err("upload refused".into());
+        }
+        self.creates_left -= 1;
+        self.inner.create(rel, bytes)
+    }
+}
+
+/// A device that writes events through a [`Journal`] and packs them.
+struct Dev {
+    data: PathBuf,
+    journal: Journal,
+}
+
+impl Dev {
+    fn new(root: &Path, name: &str) -> Self {
+        let data = root.join(name);
+        fs::create_dir_all(&data).unwrap();
+        let journal = Journal::new(&data, data.with_extension("local"));
+        Self { data, journal }
+    }
+    fn safe(&self) -> Safe {
+        safe_of(&self.data)
+    }
+    fn write(&self, n: usize) {
+        for _ in 0..n {
+            self.journal
+                .append("a", 1, |seq, _| Ok((format!("{{\"seq\":{seq}}}\n"), ())))
+                .unwrap();
+        }
+    }
+    /// Pack as tomorrow: today's files make one pack.
+    fn pack(&self) -> PathBuf {
+        let policy = Policy {
+            min_age: Std::ZERO,
+            ..Policy::default()
+        };
+        let now = SystemTime::now() + Std::from_secs(86_400);
+        self.journal
+            .pack_at("a", &policy, now)
+            .unwrap()
+            .pop()
+            .unwrap()
+    }
+    fn plain(&self) -> usize {
+        names(&self.data)
+            .iter()
+            .filter(|p| !pack::is_pack(p))
+            .count()
+    }
+    fn sync(&self, cloud: &mut dyn Remote, list: &mut RemoteList) -> sync_files::Result<()> {
+        sync_remote(&self.data, None, cloud, list, true, &self.safe()).map(|_| ())
+    }
+}
+
+fn traced(safe: &Safe, action: &str) -> usize {
+    safe.read_trace()
+        .iter()
+        .filter(|t| t.action == action)
+        .count()
+}
+
+#[test]
+fn what_a_failed_sync_copied_is_traced() {
+    let root = tmp("failtrace");
+    let mut cloud = Odd::new(FakeCloud::default());
+    cloud
+        .inner
+        .create("journal/phone/x.jsonl", b"{}\n")
+        .unwrap();
+    let a = root.join("a");
+    for seq in 1..=3 {
+        write_event(&a, "mac", seq, "{}");
+    }
+    cloud.creates_left = 2;
+    let r = sync_remote(
+        &a,
+        None,
+        &mut cloud,
+        &mut RemoteList::default(),
+        true,
+        &safe_of(&a),
+    );
+    assert!(r.is_err(), "the third upload is refused");
+    assert_eq!(cloud.inner.files.len(), 3, "one there before, two uploaded");
+    let safe = safe_of(&a);
+    assert_eq!(traced(&safe, "pulled"), 1);
+    assert_eq!(traced(&safe, "pushed"), 2);
+}
+
+#[test]
+fn local_removals_are_traced_even_when_a_remote_delete_fails() {
+    let root = tmp("rmtrace");
+    let mut cloud = Odd::new(FakeCloud {
+        deletable: true,
+        ..Default::default()
+    });
+    let a = Dev::new(&root, "a");
+    let mut list = RemoteList::default();
+    a.write(4);
+    a.sync(&mut cloud, &mut list).unwrap();
+    a.pack();
+    let before = a.plain();
+    cloud.fail_delete = true;
+    assert!(a.sync(&mut cloud, &mut list).is_err());
+    let gone = before - a.plain();
+    assert!(gone > 0, "files were removed here");
+    assert_eq!(traced(&a.safe(), "removed"), gone);
+    assert_eq!(a.safe().kept().len(), gone, "each one kept in the attic");
+}
+
+#[test]
+fn a_download_cut_short_fails_and_the_next_sync_completes_it() {
+    let root = tmp("cut");
+    let mut cloud = Odd::new(FakeCloud::default());
+    let (a, b) = (root.join("a"), root.join("b"));
+    let (mut la, mut lb) = (RemoteList::default(), RemoteList::default());
+    write_event(&a, "mac", 1, "{\"some\":\"event\"}");
+    sync_remote(&a, None, &mut cloud, &mut la, true, &safe_of(&a)).unwrap();
+    cloud.half_reads = true;
+    write_event(&b, "phone", 1, "{\"other\":\"event\"}");
+    let e = sync_remote(&b, None, &mut cloud, &mut lb, true, &safe_of(&b)).unwrap_err();
+    assert_eq!(
+        e,
+        Error::Other(format!(
+            "download cut short: {}",
+            rel_text(&rel_of("mac", 1))
+        ))
+    );
+    assert!(
+        !b.join(rel_of("mac", 1)).exists(),
+        "never taken for the file"
+    );
+    assert_eq!(
+        cloud.inner.files.len(),
+        2,
+        "the rest of the sync went on: b's own file is up"
+    );
+    assert_eq!(lb.settled.len(), 1, "the cut one is not settled");
+    cloud.half_reads = false;
+    sync_remote(&b, None, &mut cloud, &mut lb, true, &safe_of(&b)).unwrap();
+    sync_remote(&a, None, &mut cloud, &mut la, true, &safe_of(&a)).unwrap();
+    assert_eq!(contents(&a), contents(&b));
+    assert_eq!(cloud.inner.files.len(), 2, "nothing uploaded twice");
+}
+
+#[test]
+fn a_damaged_remote_pack_is_read_once_and_nothing_is_removed() {
+    let root = tmp("damaged");
+    let mut cloud = FakeCloud {
+        deletable: true,
+        ..Default::default()
+    };
+    let a = Dev::new(&root, "a");
+    let mut list = RemoteList::default();
+    a.write(10);
+    a.sync(&mut cloud, &mut list).unwrap();
+    let p = a.pack();
+    // The same name and size, other bytes: it can never be replaced.
+    let p = p.strip_prefix(&a.data).unwrap().to_path_buf();
+    let mut bad = fs::read(a.data.join(&p)).unwrap();
+    let n = bad.len();
+    bad[n - 4] ^= 1;
+    cloud.create(&rel_text(&p), &bad).unwrap();
+    let (plain, remote_files) = (a.plain(), cloud.rels().len());
+    for _ in 0..3 {
+        let before = cloud.reads;
+        let r = sync_remote(&a.data, None, &mut cloud, &mut list, true, &a.safe()).unwrap();
+        assert!(cloud.reads - before <= 1, "{} reads", cloud.reads - before);
+        assert!(r.removed.is_empty() && r.removed_there.is_empty());
+        assert_eq!(a.plain(), plain);
+        assert_eq!(cloud.rels().len(), remote_files);
+    }
+}
+
+#[test]
+fn a_pack_with_huge_numbers_is_not_verified_and_does_not_panic() {
+    for (len, off) in [(u64::MAX, 2), (1, u64::MAX), (u64::MAX, u64::MAX)] {
+        let m = format!(
+            "{{\"pack\":1,\"device\":\"a\",\"last_seq\":1,\"len\":1,\"files\":[[\"journal/a/x.jsonl\",{len},\"00\",{off}]]}}\nx"
+        );
+        assert!(pack::verify(m.as_bytes()).is_none(), "{len} {off}");
+    }
+    let m = format!(
+        "{{\"pack\":1,\"device\":\"a\",\"last_seq\":1,\"len\":{},\"files\":[]}}\nx",
+        u64::MAX
+    );
+    assert!(pack::verify(m.as_bytes()).is_none());
+}
+
+// ---------- A file that fails does not keep the others from travelling ----------
+
+/// A cloud one of whose files cannot be read.
+struct Unreadable {
+    inner: FakeCloud,
+    bad: String,
+    tries: usize,
+}
+
+impl Remote for Unreadable {
+    fn start_token(&mut self) -> sync_files::Result<String> {
+        self.inner.start_token()
+    }
+    fn list_all(&mut self) -> sync_files::Result<Vec<RemoteFile>> {
+        self.inner.list_all()
+    }
+    fn changes(&mut self, token: &str) -> sync_files::Result<(Vec<Change>, String)> {
+        self.inner.changes(token)
+    }
+    fn read(&mut self, id: &str) -> sync_files::Result<Vec<u8>> {
+        if id == self.bad {
+            self.tries += 1;
+            return Err("read refused".into());
+        }
+        self.inner.read(id)
+    }
+    fn create(&mut self, rel: &str, bytes: &[u8]) -> sync_files::Result<RemoteFile> {
+        self.inner.create(rel, bytes)
+    }
+}
+
+#[test]
+fn one_remote_file_that_cannot_be_read_does_not_stop_the_others() {
+    let root = tmp("onebad");
+    let mut inner = FakeCloud::default();
+    let bad = inner.create("journal/mac/1.jsonl", b"{\"n\":1}\n").unwrap();
+    inner.create("journal/mac/2.jsonl", b"{\"n\":2}\n").unwrap();
+    let mut cloud = Unreadable {
+        inner,
+        bad: bad.id.clone(),
+        tries: 0,
+    };
+    let b = root.join("b");
+    let mut lb = RemoteList::default();
+    write_event(&b, "phone", 1, "{}");
+    let e = sync_remote(&b, None, &mut cloud, &mut lb, true, &safe_of(&b)).unwrap_err();
+    assert_eq!(e, Error::Other("read refused".into()));
+    assert!(!b.join("journal/mac/1.jsonl").exists());
+    assert!(
+        b.join("journal/mac/2.jsonl").exists(),
+        "the next file was still pulled"
+    );
+    assert_eq!(cloud.inner.files.len(), 3, "and ours still uploaded");
+    assert!(!lb.settled.contains(&bad.id), "the bad one is not settled");
+    assert_eq!(cloud.tries, 1);
+    // Once it reads again, the next sync brings it.
+    sync(&b, &mut cloud.inner, &mut lb);
+    assert_eq!(local_rels(&b), cloud.inner.rels());
+    assert_eq!(cloud.inner.files.len(), 3, "nothing uploaded twice");
+}
+
+#[test]
+fn three_remote_failures_in_a_row_stop_the_sync() {
+    let root = tmp("threebad");
+    let a = root.join("a");
+    let mut cloud = Odd::new(FakeCloud::default());
+    for seq in 1..=6 {
+        write_event(&a, "mac", seq, "{}");
+    }
+    cloud.creates_left = 0;
+    let mut la = RemoteList::default();
+    assert!(sync_remote(&a, None, &mut cloud, &mut la, true, &safe_of(&a)).is_err());
+    assert_eq!(cloud.refused, 3, "the other uploads are not even tried");
+    cloud.creates_left = usize::MAX;
+    sync_remote(&a, None, &mut cloud, &mut la, true, &safe_of(&a)).unwrap();
+    assert_eq!(cloud.inner.files.len(), 6);
 }

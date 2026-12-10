@@ -157,6 +157,8 @@ Notes:
   device that syncs.
 - Copying into **this device's own folder** (`journal/<my device>/…`) MUST
   hold the device's journal lock, so a concurrent append numbers `seq` after it.
+  The lock is taken once the shared side has been read, for the local write
+  only (§7): an append never waits for the shared side.
 - **Kept copy name:** `<stem>` is the file name without `.jsonl`; `<hash>` is
   the low 32 bits of the **FNV-1a 64** hash of the copied content, as 8
   lowercase hex digits. Every implementation MUST use the same hash, so two
@@ -166,6 +168,12 @@ Notes:
   - test vector: `"a"` → `8601ec8c`
 - The comparison by length is enough for immutable files; contents are read
   only when lengths differ.
+- **A file that fails** — it cannot be read or written, on either side —
+  does not stop the sync: it is skipped, the other files are still handled,
+  and the sync ends as failed (§9) with the first error; the next sync tries
+  it again. One unreadable file must not keep every other one from
+  travelling. After **three** files failed in a row the sync stops there:
+  the shared side is likely gone, and each further try may cost a timeout.
 - A kept copy's name parses as no batch name; readers and `last_seq` handle it
   like any other file (read, deduplicated by event id).
 
@@ -390,6 +398,7 @@ A new client (another platform, another app reusing this) needs:
 8. Folder setting: relative path, inside the data folder (through a symlinked temp dir), missing parent — all refused; a valid one syncs at once.
 9. Hash test vector shared with the other implementations.
 10. Random scenarios (seeded, reproducible): devices write and sync while the shared side misbehaves (copies cut short, files deleted, folder gone, writes refused); at every step no copy anywhere is anything but a prefix of what its writer wrote, and no local file shrinks or vanishes; once healthy, a few syncs converge everywhere.
+11. One file that cannot be read: the others still travel both ways, the sync is reported failed, and the next one brings the file once it reads again; three failures in a row stop the sync.
 
 ## 17. Transport through a cloud API (no sync app)
 
@@ -451,10 +460,16 @@ plus the status fields of §9 and the account e-mail.
 | contents diverge | write theirs here as `<stem>~<hash>.jsonl`; upload ours as `<stem>~<hash>.jsonl` (also written here) (**diverged**) |
 
    then add `id` to `settled`. Uploads happen only if no non-empty remote file already has that name.
+   The bytes a `read` returns MUST be as many as the listed size; else they
+   are never taken for the file. A file that fails — bytes cut short, a
+   `read` or a local write refused — is skipped as in §6: `id` is not
+   settled, the rest of the sync goes on (until three fail in a row), the
+   sync ends as failed (§9), and the next one reads it again.
 3. **Push**: every local file whose name no non-empty remote file has is uploaded
    (`create`), whatever device wrote it — an empty remote file, an upload that
    failed half-way, stands for nothing; the size the store answers MUST equal
-   the bytes sent, else the sync fails (the next one compares and repairs).
+   the bytes sent, else that file failed (skipped as above; the next sync
+   compares and repairs).
 4. Save the state (also after a failure: the list stays useful).
 
 Consequences: a sync with nothing new costs **one request** (`changes`), reads
@@ -527,15 +542,18 @@ nothing: it is copied like any file, and nothing is ever removed on its word.
 ### Making one (the device's own files only, under its journal lock)
 
 Packs follow the calendar (UTC days, read from the files' names), so that a
-device keeps about one file per day of the last month and one per month
-before, whatever it writes:
+device keeps about one file per day of the last month or two and one per
+month before, whatever it writes:
 
 - the files of the day in progress stay as they are, and so does any file
   younger than `min_age` (1 h: it has not travelled yet);
-- a past day of the last `daily_days` (30) days gets **one pack**: all its
-  files and packs not yet held by a pack — a day with one file keeps it;
-- a day older than that goes into its **month's pack**: the month's files,
-  day packs and former month pack, all of them, into one new pack;
+- a past day gets **one pack**: all its files and packs not yet held by a
+  pack — a day with one file keeps it;
+- a month whose **last day** is more than `daily_days` (30) days old gets its
+  **month's pack**: the month's files and day packs (and a former month pack,
+  when a file came late), all of them, into one new pack. Not before: made
+  as each day got old, the month's pack would be written again day after
+  day, every former one going to the attic (§20) — many times the journal;
 - a pack made before spanning several days (the former count-based packs)
   waits for its month and goes into it whole (into its last day's month);
 - a new pack always holds **every** file and pack it replaces, so it covers
@@ -552,6 +570,12 @@ another verified pack lists every file it lists — the larger, or, both
 listing the same, the one with the greater name, so two packs never cover
 each other.
 
+A pack covers files of **its own folder** only (`journal/<device>/`, where
+it is): an entry naming a file of another folder covers nothing, and a pack
+supersedes only packs of its folder. (A device packs its own files; a pack
+that took another folder's files away would take that device's last `seq`
+with them, §5.)
+
 - A sync (§6, §17) does not copy a covered file: the pack carries it.
 - A sync removes a covered file from a side only when **all** of these hold:
   the covering pack is present and verified **on both sides** of this sync;
@@ -559,21 +583,26 @@ each other.
   kept in the attic first (§20); the removal is traced. Its own folder's
   files are removed under the journal lock.
 - A shared store that cannot remove (or a cloud API without delete) keeps its
-  covered files: harmless, they are not copied back.
+  covered files: harmless, they are not copied back — nor read.
+- An implementation MAY remember that a pack of the device's own data folder
+  was verified, for as long as the file keeps its length and modification
+  time (and is not just written), to spare reading every pack at every sync.
+  A removal never relies on that: it reads the pack again, on both sides.
 - A device not yet updated copies covered files back: harmless, the next
   updated device files them away again (into its attic).
 
 ### Tests
 
 1. A pack holds its files byte for byte and removes nothing; the same files give the same pack.
-2. Past days get a pack each for 30 days, then one per month, merging the day packs and the former month pack; a lone file of a day, the day in progress and files younger than `min_age` stay; a pack of several days waits for its month; `last_seq` follows on.
+2. Past days get a pack each; a month gets one pack once its last day is more than 30 days old, merging its day packs — made once, not day after day; a lone file of a day, the day in progress and files younger than `min_age` stay; a pack of several days waits for its month; `last_seq` follows on.
 3. A damaged, cut or extended pack is not verified and covers nothing.
 4. Files go once the pack is verified on both sides, each in the attic; another device files its copies away; a new device gets the pack only; one more round does nothing.
 5. A pack on one side only (a pull) removes nothing.
 6. A damaged copy of the pack on the shared side removes nothing anywhere; it is reported once.
-7. A store that cannot remove keeps its files; they are not copied back.
+7. A store that cannot remove keeps its files; they are not copied back, nor read.
 8. Random writes, syncs, packs, damaged and deleted shared files: no device ever stops reading an event it could read.
 9. Through a cloud API: the pack travels, covered files are not downloaded, remote ones deleted only when the provider can.
+10. A verified pack listing files of another folder covers none of them and removes nothing.
 
 ## 19. The read cache
 
@@ -603,6 +632,8 @@ In the device's local folder (never shared):
   when it changes): `{"ts","via","action","file","len","hash","note"}`, `via`
   = `folder`, `cloud`, `pack`, `restore`. Past 2 MiB it is renamed with its
   date (`sync-trace-<time>.jsonl`) and a new one starts; none is deleted.
+  A sync that fails still traces what it copied before failing, and a
+  removal is traced as soon as it is made — not at the end of the sync.
 
 An app SHOULD let the user see the trace and restore the attic (a command, a
 check).

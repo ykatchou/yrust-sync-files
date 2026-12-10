@@ -13,14 +13,17 @@
 //!   ours; otherwise both are kept, on both sides (`<name>~<hash>.jsonl`);
 //! - the remote list is kept between syncs ([`RemoteList`], in the app's
 //!   state file) and updated incrementally, with a whole listing once a day;
+//! - a file that fails is skipped, the others still travel, and the sync
+//!   ends as failed: the next one tries it again;
 //! - every copy, kept copy and removal is traced in the device's [`Safe`].
 //!
 //! The provider itself (HTTP, sign-in) is the app's: a [`Remote`].
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Fails, Result};
 use crate::files::{self, beside, rel_text};
+use crate::lock::DirLock;
 use crate::mirror::{Own, Report};
-use crate::pack::{self, Coverage};
+use crate::pack::{self, Check, Coverage};
 use crate::safe::{Safe, Trace};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -141,7 +144,8 @@ pub fn safe_rel(rel: &str) -> Option<PathBuf> {
 
 /// Copy what each side lacks to the other. `data`: the journal's root here;
 /// `own`: this device's folder and journal lock (files brought into it);
-/// `safe`: the device's attic and trace.
+/// `safe`: the device's attic and trace. A file that fails is skipped and
+/// the others still travel; the sync then ends as failed (§6).
 pub fn sync_remote(
     data: &Path,
     own: Option<&Own>,
@@ -150,260 +154,343 @@ pub fn sync_remote(
     push: bool,
     safe: &Safe,
 ) -> Result<Report> {
-    let report = copy_remote(data, own, remote, list, push, safe);
-    if let Ok(r) = &report {
-        safe.trace_report("cloud", r);
+    let mut report = Report::default();
+    let done = Run {
+        data,
+        own,
+        remote,
+        list,
+        push,
+        safe,
+        report: &mut report,
+        here: BTreeMap::new(),
+        fails: Fails::default(),
+        bad: BTreeSet::new(),
+        local: BTreeMap::new(),
     }
-    report
+    .copy();
+    // What was copied is traced even when the sync then failed.
+    safe.trace_report("cloud", &report);
+    done.map(|()| report)
 }
 
-fn copy_remote(
-    data: &Path,
-    own: Option<&Own>,
-    remote: &mut dyn Remote,
-    list: &mut RemoteList,
+/// One sync through a cloud API: what it works on.
+struct Run<'a> {
+    data: &'a Path,
+    own: Option<&'a Own>,
+    remote: &'a mut dyn Remote,
+    list: &'a mut RemoteList,
     push: bool,
-    safe: &Safe,
-) -> Result<Report> {
-    list.refresh(remote)?;
-    files::own_root(data)?;
-    let mut report = Report::default();
-    let mut here = files::files(data, None);
-    let guard = |rel: &Path| match own {
-        Some(o) => o.guard(rel),
-        None => Ok(None),
-    };
-    // Remote files, grouped by name (two devices may upload the same name).
-    let mut by_rel: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
-    for (id, (rel, size)) in &list.files {
-        by_rel
-            .entry(rel.clone())
-            .or_default()
-            .push((id.clone(), *size));
-    }
-    // Packs first: the files they cover need not travel (§18).
-    let mut ordered: Vec<(&String, &Vec<(String, u64)>)> = by_rel.iter().collect();
-    ordered.sort_by_key(|(r, _)| !pack::is_pack(Path::new(r.as_str())));
-    let mut cover: Option<Coverage> = None;
-    for (rel_s, variants) in ordered {
-        let Some(rel) = safe_rel(rel_s) else { continue };
-        let path = data.join(&rel);
-        let is_pack = pack::is_pack(&rel);
-        if !is_pack && cover.is_none() {
-            cover = Some(Coverage::of_folder(data));
+    safe: &'a Safe,
+    report: &'a mut Report,
+    /// The journal files here: relative path → length.
+    here: BTreeMap<PathBuf, u64>,
+    /// The files that failed: skipped, the sync going on (§6).
+    fails: Fails,
+    /// Remote packs read in this sync and found not verified: not read again.
+    bad: BTreeSet<String>,
+    /// Packs read here in this sync for a removal: their length if verified.
+    local: BTreeMap<PathBuf, Option<u64>>,
+}
+
+impl Run<'_> {
+    /// The journal lock when `rel` is in this device's own folder.
+    fn guard(&self, rel: &Path) -> Result<Option<DirLock>> {
+        match self.own {
+            Some(o) => o.guard(rel),
+            None => Ok(None),
         }
-        for (id, size) in variants {
-            if *size == 0 {
-                continue;
+    }
+
+    /// The algorithm of §17.
+    fn copy(mut self) -> Result<()> {
+        self.list.refresh(self.remote)?;
+        files::own_root(self.data)?;
+        self.here = files::files(self.data, None);
+        // Remote files, grouped by name (two devices may upload the same name).
+        let mut by_rel: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
+        for (id, (rel, size)) in &self.list.files {
+            by_rel
+                .entry(rel.clone())
+                .or_default()
+                .push((id.clone(), *size));
+        }
+        // Packs first: the files they cover need not travel (§18).
+        let mut ordered: Vec<(&String, &Vec<(String, u64)>)> = by_rel.iter().collect();
+        ordered.sort_by_key(|(r, _)| !pack::is_pack(Path::new(r.as_str())));
+        let mut cover: Option<Coverage> = None;
+        for (rel_s, variants) in ordered {
+            let Some(rel) = safe_rel(rel_s) else { continue };
+            let is_pack = pack::is_pack(&rel);
+            if !is_pack && cover.is_none() {
+                // Every remote pack is here by now (or failed).
+                cover = Some(Coverage::of_folder(self.data));
             }
-            if !is_pack && cover.as_ref().is_some_and(|c| c.listed(&rel, *size)) {
-                list.settled.insert(id.clone());
-                continue;
-            }
-            match here.get(&rel).copied() {
-                None => {
-                    let theirs = remote.read(id)?;
-                    let _own = guard(&rel)?;
-                    files::write(data, &path, &theirs)?;
-                    here.insert(rel.clone(), theirs.len() as u64);
-                    report.pulled.push(rel.clone());
+            for (id, size) in variants {
+                if *size == 0 {
+                    continue;
                 }
-                Some(n) if n == *size => {}
-                Some(_) if list.settled.contains(id) => {}
-                Some(_) => {
-                    let theirs = remote.read(id)?;
-                    let mine = files::read(&path)?;
-                    // A remote copy that extends ours replaces it; else ours goes up as a kept copy.
-                    let ours_up = if theirs.starts_with(&mine) {
-                        let _own = guard(&rel)?;
-                        files::write(data, &path, &theirs)?;
-                        here.insert(rel.clone(), theirs.len() as u64);
-                        report.pulled.push(rel.clone());
-                        false
-                    } else if mine.starts_with(&theirs) {
-                        true
-                    } else {
-                        // Two contents under one name: both kept, on both sides.
-                        let kept = beside(&path, &theirs);
-                        if !kept.exists() {
-                            let _own = guard(&rel)?;
-                            files::write(data, &kept, &theirs)?;
-                            here.insert(
-                                kept.strip_prefix(data).unwrap_or(&kept).to_path_buf(),
-                                theirs.len() as u64,
-                            );
-                        }
-                        report.diverged.push(rel.clone());
-                        true
-                    };
-                    if push && ours_up {
-                        let up = rel_text(beside(&rel, &mine).as_path());
-                        if !list.files.values().any(|(r, s)| r == &up && *s > 0) {
-                            // The same name here too: both sides end with the same files.
-                            let kept = beside(&path, &mine);
-                            if !kept.exists() {
-                                let _own = guard(&rel)?;
-                                files::write(data, &kept, &mine)?;
-                                here.insert(
-                                    kept.strip_prefix(data).unwrap_or(&kept).to_path_buf(),
-                                    mine.len() as u64,
-                                );
-                            }
-                            let f = upload(remote, &up, &mine)?;
-                            list.files.insert(f.id.clone(), (f.rel, f.size));
-                            list.settled.insert(f.id);
-                            report.pushed.push(PathBuf::from(&up));
-                        }
+                // Nothing to do: a pack carries it, it is as long as ours,
+                // or this id was compared with ours already.
+                let known = (!is_pack && cover.as_ref().is_some_and(|c| c.listed(&rel, *size)))
+                    || self
+                        .here
+                        .get(&rel)
+                        .is_some_and(|n| n == size || self.list.settled.contains(id));
+                if !known {
+                    let done = self.take(&rel, id, *size);
+                    if self.fails.file(&rel, done)?.is_none() {
+                        continue; // not settled: the next sync reads it again
                     }
                 }
+                self.list.settled.insert(id.clone());
             }
-            list.settled.insert(id.clone());
         }
-    }
-    let cover = Coverage::of_folder(data);
-    if push {
-        // An empty remote file (an upload that failed half-way) does not
-        // count: ours goes up beside it.
-        let names: BTreeSet<String> = list
-            .files
-            .values()
-            .filter(|(_, size)| *size > 0)
-            .map(|(r, _)| r.clone())
-            .collect();
-        for (rel, len) in &here {
-            let name = rel_text(rel);
-            if names.contains(&name) || cover.listed(rel, *len) {
-                continue;
+        let cover = cover.unwrap_or_else(|| Coverage::of_folder(self.data));
+        if self.push {
+            // An empty remote file (an upload that failed half-way) does not
+            // count: ours goes up beside it.
+            let names: BTreeSet<String> = self
+                .list
+                .files
+                .values()
+                .filter(|(_, size)| *size > 0)
+                .map(|(r, _)| r.clone())
+                .collect();
+            let mine: Vec<PathBuf> = self
+                .here
+                .iter()
+                .filter(|(rel, len)| !cover.listed(rel, **len))
+                .map(|(rel, _)| rel.clone())
+                .collect();
+            for rel in mine {
+                let name = rel_text(&rel);
+                if names.contains(&name) {
+                    continue;
+                }
+                let done = self.send(&rel, &name);
+                self.fails.file(&rel, done)?;
             }
-            let bytes = files::read(&data.join(rel))?;
-            let f = upload(remote, &name, &bytes)?;
-            list.files.insert(f.id.clone(), (f.rel, f.size));
-            list.settled.insert(f.id);
-            report.pushed.push(rel.clone());
         }
-    }
-    for rel in here.keys().filter(|r| pack::is_pack(r)) {
-        if let Ok(bytes) = files::read(&data.join(rel))
-            && pack::manifest(&bytes).is_some_and(|(m, at)| at as u64 + m.len == bytes.len() as u64)
-            && pack::verify(&bytes).is_none()
-        {
-            report.unverified.push(rel.clone());
+        for rel in self.here.keys().filter(|r| pack::is_pack(r)) {
+            if let Ok(Check::Damaged) = pack::check_file(&self.data.join(rel)) {
+                self.report.unverified.push(rel.clone());
+            }
         }
+        if !cover.is_empty() {
+            self.remove_covered(&cover)?;
+        }
+        self.fails.end()
     }
-    if !cover.is_empty() {
-        remove_covered(data, own, remote, list, push, safe, &cover, &mut report)?;
-    }
-    Ok(report)
-}
 
-/// Whether the remote copy `id` of a pack holds what it lists (read once).
-fn verified_remote(remote: &mut dyn Remote, list: &mut RemoteList, id: &str) -> bool {
-    if list.verified.contains(id) {
-        return true;
-    }
-    let ok = remote.read(id).is_ok_and(|b| pack::verify(&b).is_some());
-    if ok {
-        list.verified.insert(id.to_string());
-    }
-    ok
-}
-
-/// A pack holding `bytes` as `rel`, verified here and remotely.
-fn held_on_both(
-    data: &Path,
-    remote: &mut dyn Remote,
-    list: &mut RemoteList,
-    cover: &Coverage,
-    rel: &Path,
-    bytes: &[u8],
-) -> Option<PathBuf> {
-    for p in cover.holding(rel, bytes) {
-        let Ok(mine) = files::read(&data.join(p)) else {
-            continue;
+    /// One row of the table of §17: the remote file `id`, named `rel` and
+    /// `size` bytes long, compared with ours.
+    fn take(&mut self, rel: &Path, id: &str, size: u64) -> Result<()> {
+        let path = self.data.join(rel);
+        let theirs = download(self.remote, id, size, rel)?;
+        if !self.here.contains_key(rel) {
+            let _own = self.guard(rel)?;
+            files::write(self.data, &path, &theirs)?;
+            self.here.insert(rel.to_path_buf(), theirs.len() as u64);
+            self.report.pulled.push(rel.to_path_buf());
+            return Ok(());
+        }
+        let mine = files::read(&path)?;
+        // A remote copy that extends ours replaces it; else ours goes up as a kept copy.
+        let ours_up = if theirs.starts_with(&mine) {
+            let _own = self.guard(rel)?;
+            files::write(self.data, &path, &theirs)?;
+            self.here.insert(rel.to_path_buf(), theirs.len() as u64);
+            self.report.pulled.push(rel.to_path_buf());
+            false
+        } else if mine.starts_with(&theirs) {
+            true
+        } else {
+            // Two contents under one name: both kept, on both sides.
+            self.keep_beside(rel, &theirs)?;
+            self.report.diverged.push(rel.to_path_buf());
+            true
         };
-        if pack::verify(&mine).is_none() {
-            continue;
+        if self.push && ours_up {
+            let up = rel_text(beside(rel, &mine).as_path());
+            if !self.list.files.values().any(|(r, s)| r == &up && *s > 0) {
+                // The same name here too: both sides end with the same files.
+                self.keep_beside(rel, &mine)?;
+                let f = upload(self.remote, &up, &mine)?;
+                self.list.files.insert(f.id.clone(), (f.rel, f.size));
+                self.list.settled.insert(f.id);
+                self.report.pushed.push(PathBuf::from(&up));
+            }
         }
+        Ok(())
+    }
+
+    /// Write `bytes` here beside `rel` as a kept copy (`<stem>~<hash>.jsonl`),
+    /// unless it is there already.
+    fn keep_beside(&mut self, rel: &Path, bytes: &[u8]) -> Result<()> {
+        let kept = beside(rel, bytes);
+        let path = self.data.join(&kept);
+        if !path.exists() {
+            let _own = self.guard(rel)?;
+            files::write(self.data, &path, bytes)?;
+            self.here.insert(kept, bytes.len() as u64);
+        }
+        Ok(())
+    }
+
+    /// Upload our file `rel` under `name`.
+    fn send(&mut self, rel: &Path, name: &str) -> Result<()> {
+        let bytes = files::read(&self.data.join(rel))?;
+        let f = upload(self.remote, name, &bytes)?;
+        self.list.files.insert(f.id.clone(), (f.rel, f.size));
+        self.list.settled.insert(f.id);
+        self.report.pushed.push(rel.to_path_buf());
+        Ok(())
+    }
+
+    /// Whether the remote copy `id` of a pack, listed with length `len`,
+    /// holds what it lists. Read once: the state remembers the ones that do
+    /// (a remote file never changes), this sync the ones that do not.
+    fn verified_remote(&mut self, id: &str, len: u64) -> bool {
+        if self.list.verified.contains(id) {
+            return true;
+        }
+        if self.bad.contains(id) {
+            return false;
+        }
+        let ok = self
+            .remote
+            .read(id)
+            .is_ok_and(|b| b.len() as u64 == len && pack::verify(&b).is_some());
+        if ok {
+            self.list.verified.insert(id.to_string());
+        } else {
+            self.bad.insert(id.to_string());
+        }
+        ok
+    }
+
+    /// Whether the pack `p` is verified here — read now, once per sync,
+    /// whatever was checked before: a removal depends on it — and remotely.
+    fn verified_both(&mut self, p: &Path) -> bool {
+        let len = match self.local.get(p) {
+            Some(len) => *len,
+            None => {
+                let len = files::read(&self.data.join(p))
+                    .ok()
+                    .filter(|b| pack::verify(b).is_some())
+                    .map(|b| b.len() as u64);
+                self.local.insert(p.to_path_buf(), len);
+                len
+            }
+        };
+        let Some(len) = len else { return false };
         let name = rel_text(p);
-        let ids: Vec<String> = list
+        let ids: Vec<String> = self
+            .list
             .files
             .iter()
-            .filter(|(_, (r, s))| *r == name && *s == mine.len() as u64)
+            .filter(|(_, (r, s))| *r == name && *s == len)
             .map(|(id, _)| id.clone())
             .collect();
-        if ids.into_iter().any(|id| verified_remote(remote, list, &id)) {
-            return Some(p.clone());
-        }
+        ids.into_iter().any(|id| self.verified_remote(&id, len))
     }
-    None
+
+    /// A pack holding `bytes` as `rel`, verified here and remotely.
+    fn held_on_both(&mut self, cover: &Coverage, rel: &Path, bytes: &[u8]) -> Option<PathBuf> {
+        let packs: Vec<PathBuf> = cover.holding(rel, bytes).into_iter().cloned().collect();
+        packs.into_iter().find(|p| self.verified_both(p))
+    }
+
+    /// Remove the files a pack verified on both sides holds byte for byte —
+    /// here, and remotely when the provider can delete — each kept in the
+    /// attic first and traced (§18, §20).
+    fn remove_covered(&mut self, cover: &Coverage) -> Result<()> {
+        for (rel, len) in files::files(self.data, None) {
+            if !cover.listed(&rel, len) || self.fails.failed(&rel) {
+                continue;
+            }
+            let done = self.remove_here(cover, &rel);
+            self.fails.file(&rel, done)?;
+        }
+        if self.push && self.remote.can_delete() {
+            let candidates: Vec<(String, PathBuf, u64)> = self
+                .list
+                .files
+                .iter()
+                .filter_map(|(id, (r, s))| {
+                    let rel = safe_rel(r)?;
+                    cover.listed(&rel, *s).then(|| (id.clone(), rel, *s))
+                })
+                .collect();
+            for (id, rel, size) in candidates {
+                if self.fails.failed(&rel) {
+                    continue;
+                }
+                let done = self.remove_there(cover, &id, &rel, size);
+                self.fails.file(&rel, done)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove our covered file `rel`, if a pack holding its bytes is
+    /// verified on both sides.
+    fn remove_here(&mut self, cover: &Coverage, rel: &Path) -> Result<()> {
+        let bytes = files::read(&self.data.join(rel))?;
+        let Some(p) = self.held_on_both(cover, rel, &bytes) else {
+            return Ok(());
+        };
+        self.safe.keep(rel, &bytes)?;
+        let _own = self.guard(rel)?;
+        if std::fs::remove_file(self.data.join(rel)).is_ok() {
+            self.safe
+                .trace(&[Trace::new("cloud", "removed", &rel_text(rel))
+                    .bytes(&bytes)
+                    .note(rel_text(&p))]);
+            self.report.removed.push(rel.to_path_buf());
+        }
+        Ok(())
+    }
+
+    /// Delete the covered remote file `id` (`rel`, `size` bytes), if a pack
+    /// holding its bytes is verified on both sides.
+    fn remove_there(&mut self, cover: &Coverage, id: &str, rel: &Path, size: u64) -> Result<()> {
+        // Not even read unless a pack listing it is verified on both sides.
+        let packs: Vec<PathBuf> = cover.listing(rel, size).into_iter().cloned().collect();
+        if !packs.iter().any(|p| self.verified_both(p)) {
+            return Ok(());
+        }
+        let bytes = download(self.remote, id, size, rel)?;
+        let Some(p) = self.held_on_both(cover, rel, &bytes) else {
+            return Ok(());
+        };
+        self.safe.keep(rel, &bytes)?;
+        self.remote.delete(id)?;
+        self.list.files.remove(id);
+        self.list.settled.remove(id);
+        self.list.verified.remove(id);
+        self.safe
+            .trace(&[Trace::new("cloud", "removed_there", &rel_text(rel))
+                .bytes(&bytes)
+                .note(rel_text(&p))]);
+        self.report.removed_there.push(rel.to_path_buf());
+        Ok(())
+    }
 }
 
-/// Remove the files a pack verified on both sides holds byte for byte — here,
-/// and remotely when the provider can delete — each kept in the attic first
-/// and traced (§18, §20).
-#[allow(clippy::too_many_arguments)]
-fn remove_covered(
-    data: &Path,
-    own: Option<&Own>,
-    remote: &mut dyn Remote,
-    list: &mut RemoteList,
-    push: bool,
-    safe: &Safe,
-    cover: &Coverage,
-    report: &mut Report,
-) -> Result<()> {
-    let mut trace = Vec::new();
-    let here = files::files(data, None);
-    for (rel, len) in &here {
-        if !cover.listed(rel, *len) {
-            continue;
-        }
-        let bytes = files::read(&data.join(rel))?;
-        let Some(p) = held_on_both(data, remote, list, cover, rel, &bytes) else {
-            continue;
-        };
-        safe.keep(rel, &bytes)?;
-        let _own = match own {
-            Some(o) => o.guard(rel)?,
-            None => None,
-        };
-        if std::fs::remove_file(data.join(rel)).is_ok() {
-            trace.push(
-                Trace::new("cloud", "removed", &rel_text(rel))
-                    .bytes(&bytes)
-                    .note(rel_text(&p)),
-            );
-            report.removed.push(rel.clone());
-        }
+/// Read the remote file `id`, listed as `rel` with `size` bytes, whole.
+/// Bytes that are not as many as listed (a download cut short) are never
+/// taken for the file: an error, the next sync reads it again.
+fn download(remote: &mut dyn Remote, id: &str, size: u64, rel: &Path) -> Result<Vec<u8>> {
+    let bytes = remote.read(id)?;
+    if bytes.len() as u64 != size {
+        return Err(Error::Other(format!(
+            "download cut short: {}",
+            rel_text(rel)
+        )));
     }
-    if push && remote.can_delete() {
-        let candidates: Vec<(String, PathBuf)> = list
-            .files
-            .iter()
-            .filter_map(|(id, (r, s))| {
-                let rel = safe_rel(r)?;
-                cover.listed(&rel, *s).then(|| (id.clone(), rel))
-            })
-            .collect();
-        for (id, rel) in candidates {
-            let bytes = remote.read(&id)?;
-            let Some(p) = held_on_both(data, remote, list, cover, &rel, &bytes) else {
-                continue;
-            };
-            safe.keep(&rel, &bytes)?;
-            remote.delete(&id)?;
-            list.files.remove(&id);
-            list.settled.remove(&id);
-            trace.push(
-                Trace::new("cloud", "removed_there", &rel_text(&rel))
-                    .bytes(&bytes)
-                    .note(rel_text(&p)),
-            );
-            report.removed_there.push(rel);
-        }
-    }
-    safe.trace(&trace);
-    Ok(())
+    Ok(bytes)
 }
 
 /// Upload, then check the size the store reports.

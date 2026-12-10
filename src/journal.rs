@@ -12,9 +12,9 @@
 //!   write in progress) ignored, packs read through their body — through
 //!   the local cache when the app gives one;
 //! - [`Journal::pack`]: the device's files of past days gathered into
-//!   packs — one per day for the last 30 days, one per month before —,
-//!   verified, traced; the files stay until a sync finds the pack verified
-//!   on both sides (§18) — they go to the attic then (§20).
+//!   packs — one per day, then one per month once the whole month is more
+//!   than 30 days old —, verified, traced; the files stay until a sync finds
+//!   the pack verified on both sides (§18) — they go to the attic then (§20).
 
 use crate::error::{Error, Result};
 use crate::files::{self, JOURNAL_DIR};
@@ -48,14 +48,14 @@ pub struct Read<E> {
     pub issues: Vec<Issue>,
 }
 
-/// When [`Journal::pack`] gathers files (§18): one pack per past day for the
-/// last `daily_days` days, one per month before.
+/// When [`Journal::pack`] gathers files (§18): one pack per past day, then
+/// one per month once the month's last day is more than `daily_days` old.
 #[derive(Clone, Debug)]
 pub struct Policy {
     /// A file younger than this is left alone (still travelling).
     pub min_age: Duration,
-    /// Past days younger than this many days get a pack each; older ones,
-    /// one per month.
+    /// A past day gets a pack; a month whose every day is older than this
+    /// many days gets one pack — made once, not day after day.
     pub daily_days: u32,
 }
 
@@ -76,6 +76,16 @@ enum Period {
     Month(i32, u32),
 }
 
+/// The last day of the month of `day`.
+fn month_end(day: chrono::NaiveDate) -> chrono::NaiveDate {
+    use chrono::Datelike;
+    let (y, m) = (day.year(), day.month());
+    let next = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    chrono::NaiveDate::from_ymd_opt(next.0, next.1, 1)
+        .and_then(|d| d.pred_opt())
+        .unwrap_or(day)
+}
+
 /// The UTC day a journal file's name starts with (`YYYYMMDDT…`).
 fn day_of(rel: &str) -> Option<chrono::NaiveDate> {
     let name = rel.rsplit('/').next()?;
@@ -90,6 +100,7 @@ pub struct Journal {
     lock_dir: PathBuf,
     lock_name: String,
     cache: Option<PathBuf>,
+    safe: Option<Safe>,
 }
 
 impl Journal {
@@ -99,6 +110,7 @@ impl Journal {
             lock_dir: lock_dir.into(),
             lock_name: LOCK.into(),
             cache: None,
+            safe: None,
         }
     }
 
@@ -112,6 +124,20 @@ impl Journal {
     pub fn cache(mut self, file: impl Into<PathBuf>) -> Self {
         self.cache = Some(file.into());
         self
+    }
+
+    /// Where the packs written are traced (default: the lock's folder) —
+    /// the device's safe, the one its syncs use ([`crate::Mirror::safe`]).
+    pub fn safe(mut self, safe: Safe) -> Self {
+        self.safe = Some(safe);
+        self
+    }
+
+    /// The trace of this device's packs.
+    pub fn the_safe(&self) -> Safe {
+        self.safe
+            .clone()
+            .unwrap_or_else(|| Safe::new(&self.lock_dir))
     }
 
     pub fn root(&self) -> &Path {
@@ -249,10 +275,10 @@ impl Journal {
 
     // ---------- Packs ----------
 
-    /// Gather `device`'s files of past days into packs (§18): one per day
-    /// for the last `policy.daily_days` days, one per month before — each
-    /// new pack holding every file and pack of its period not yet held by
-    /// one, so it covers them all. Under the journal lock; each pack is
+    /// Gather `device`'s files of past days into packs (§18): one per day,
+    /// then one per month once its last day is more than
+    /// `policy.daily_days` old — each new pack holding every file and pack
+    /// of its period not yet held by one, so it covers them all. Under the journal lock; each pack is
     /// verified as built and as written, and traced. Nothing is removed
     /// here: a sync removes the covered files once the pack is verified on
     /// both sides. Returns the packs written.
@@ -282,7 +308,10 @@ impl Journal {
             if last >= today {
                 return None; // the day is not over
             }
-            if (today - last).num_days() > i64::from(policy.daily_days) {
+            // A month's pack is made once: when the whole month is old enough
+            // (made as each day got old, it was written again day after day,
+            // each former one going to the attic).
+            if (today - month_end(last)).num_days() > i64::from(policy.daily_days) {
                 use chrono::Datelike;
                 Some(Period::Month(last.year(), last.month()))
             } else {
@@ -371,7 +400,7 @@ impl Journal {
                 .bytes(b)
                 .note(name.clone())
         }));
-        Safe::new(&self.lock_dir).trace(&trace);
+        self.the_safe().trace(&trace);
         Ok(Some(path))
     }
 

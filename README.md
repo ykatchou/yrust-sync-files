@@ -29,9 +29,13 @@ in all three repositories (`just spec-sync`, `just spec-check`).
 - **Everything is traced**: each file a sync pulled, pushed, kept twice or
   removed, each pack written, each damaged pack met, each sync error — with
   its length and hash — in the device's `sync-trace.jsonl`.
-- **Loading stays fast**: past days go into packs — one a day for the last
-  30 days, one a month before — so the number of files stops growing, and a
-  local read cache spares opening each one.
+- **Loading stays fast**: past days go into packs — one a day, then one a
+  month once the month has been over for 30 days — so the number of files
+  stops growing, and a local read cache spares opening each one.
+- **One bad file does not stop the rest**: a file that cannot be read or
+  written is skipped, the others still travel, and the sync is reported
+  failed until that file gets through (three failures in a row stop a sync:
+  the shared side is likely gone).
 - **Nothing shrinks.** A copy is replaced only by a longer one that starts
   with it. A sync app's partial download is completed later; a shorter copy
   in the shared folder that changed less than 30 s ago is left alone, because
@@ -92,8 +96,9 @@ dialog.
 ### Through another store
 
 Implement `Shared` (`describe`, `reachable`, `files`, `read`, `write`,
-`exists`, `fresh`, and `remove` to let covered files go — without it they
-stay) and pass it to `Mirror::with_shared(Arc::new(store), data)`.
+`exists`, `fresh`, and — to let covered files go — `remove` with
+`can_remove` returning `true`; without them they stay) and pass it to
+`Mirror::with_shared(Arc::new(store), data)`.
 
 ### Through a cloud API
 
@@ -117,6 +122,9 @@ journal.pack("mac-x1y2", &Policy::default())?;        // after a sync: past days
 Safe::new(local).restore("/Users/me/.app".as_ref())?; // put the attic back, if ever needed
 ```
 
+The packs written are traced in the lock's folder (`local` here);
+`journal.safe(Safe::new(dir))` puts the trace where the syncs put theirs.
+
 The crate only needs each event's `id` (and `device`/`seq` for files not
 named by the crate); what an event means stays the app's.
 
@@ -125,7 +133,7 @@ named by the crate); what an event means stays the app's.
 ```bash
 just              # the recipes
 just test         # every test (cargo test)
-just t mirror     # one test file: files, lock, folder, error, mirror, remote, chaos
+just t mirror     # one test file: files, lock, folder, error, journal, pack, mirror, remote, chaos
 just chaos        # long random scenarios, in release (200 seeds × 300 steps)
 just chaos-seed 17
 just lint         # clippy -D warnings
@@ -143,8 +151,11 @@ inject faults, and a seeded random generator):
 | `files.rs` | listing, hidden and empty files, crash-safe and concurrent writes, the root never created, kept-copy names, FNV test vectors |
 | `lock.rs` | one holder at a time, release on drop, threads |
 | `folder.rs` | path rules (relative, overlap through links, missing parent), sync apps found in a home folder, labels |
-| `mirror.rs` | meeting and converging, idempotence, a missing folder, repairs, fresh and longer copies, diverging contents, pull and pull_own, the journal lock, status, concurrency, store faults (unreachable, offline, refused or cut writes) |
-| `remote.rs` | ids compared once, incremental listing and daily full listing, wiped or trashed files, diverging contents, unsafe names, empty remote files, failed or short uploads, state round trip |
+| `error.rs` | the texts of the errors, conversions |
+| `journal.rs` | batches and `seq`, device ids, the tolerant reader, the signature, the read cache, concurrent readers and writers |
+| `pack.rs` | packs built and verified, one per past day then one per month (made once), covered files removed only once the pack is verified on both sides, a pack covering its own folder only, checks remembered, the attic and its restore, the trace, packs through a cloud API |
+| `mirror.rs` | meeting and converging, idempotence, a missing folder, repairs, fresh and longer copies, diverging contents, pull and pull_own, the journal lock, status, concurrency, store faults (unreachable, offline, refused or cut writes), a file that fails skipped while the others travel |
+| `remote.rs` | ids compared once, incremental listing and daily full listing, wiped or trashed files, diverging contents, unsafe names, empty remote files, failed or short uploads, downloads cut short, a file that fails skipped, state round trip |
 | `chaos.rs` | seeded random scenarios through a folder, a faulty store and a faulty cloud: invariants checked after every step, then convergence |
 
 `chaos.rs` checks, after every step, that every copy anywhere is a prefix of

@@ -233,6 +233,9 @@ impl Shared for Mem {
     fn fresh(&self, _: &Path) -> bool {
         self.faults().fresh
     }
+    fn can_remove(&self) -> bool {
+        true
+    }
     fn remove(&self, rel: &Path) -> sync_files::Result<()> {
         if self.faults().offline {
             return Err("offline".into());
