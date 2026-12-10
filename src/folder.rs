@@ -10,9 +10,9 @@ pub fn expand(path: &str) -> Option<PathBuf> {
     if p.is_empty() {
         return None;
     }
-    Some(match (p.strip_prefix("~/"), dirs::home_dir()) {
+    Some(match (p.strip_prefix("~/"), std::env::home_dir()) {
         (Some(rest), Some(home)) => home.join(rest),
-        _ if p == "~" => dirs::home_dir().unwrap_or_else(|| PathBuf::from(p)),
+        _ if p == "~" => std::env::home_dir().unwrap_or_else(|| PathBuf::from(p)),
         _ => PathBuf::from(p),
     })
 }
@@ -124,7 +124,7 @@ pub fn in_cloud(p: &Path) -> bool {
 /// Folders of sync apps found on this computer: (name, suggested folder
 /// `<sync app folder>/<app>`). Old, unmounted copies are skipped.
 pub fn cloud_folders(app: &str) -> Vec<(String, PathBuf)> {
-    match dirs::home_dir() {
+    match std::env::home_dir() {
         Some(home) => cloud_folders_in(&home, app),
         None => Vec::new(),
     }
@@ -176,7 +176,7 @@ pub fn cloud_folders_in(home: &Path, app: &str) -> Vec<(String, PathBuf)> {
 /// rest of the path ("Google Drive/yvino"); a phone's storage as "Phone/…";
 /// else with `~`.
 pub fn short_label(folder: &Path) -> String {
-    short_label_in(dirs::home_dir().as_deref(), folder)
+    short_label_in(std::env::home_dir().as_deref(), folder)
 }
 
 /// [`short_label`] with a given home folder (`None`: none known).

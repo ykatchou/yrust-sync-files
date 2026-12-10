@@ -15,7 +15,7 @@ fn expand_paths() {
     assert_eq!(expand("   "), None);
     assert_eq!(expand(" /a/b "), Some(PathBuf::from("/a/b")));
     assert_eq!(expand("rel"), Some(PathBuf::from("rel")));
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = std::env::home_dir() {
         assert_eq!(expand("~/x/y"), Some(home.join("x/y")));
         assert_eq!(expand("~"), Some(home));
     }
