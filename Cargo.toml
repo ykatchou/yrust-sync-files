@@ -1,6 +1,6 @@
 [package]
 name = "yrust-sync-files"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Share an app's append-only journal between devices without a server: through a folder a sync app keeps (Google Drive, Dropbox…), an Android document tree, or a cloud API — never deleting, never shrinking, keeping both contents when they differ"
