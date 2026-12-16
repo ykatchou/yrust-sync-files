@@ -1085,3 +1085,18 @@ fn a_bad_pack_there_does_not_stop_the_files() {
     assert_eq!(m.sync().unwrap_err(), "read refused");
     assert_eq!(names(&b), vec![file], "read once, skipped, the rest pulled");
 }
+
+#[test]
+fn a_lock_that_cannot_be_taken_is_said_in_the_status() {
+    // The lock failing (a platform without file locks, a folder in its
+    // place) stops every sync: the status says so, not a silent stop.
+    let root = tmp("lockfail");
+    let d = drive(&root);
+    let (data, m) = device(&root, "a", &d);
+    fs::create_dir_all(data.join("sync.lock")).unwrap();
+    assert!(m.sync().is_err());
+    assert!(m.status().error.is_some(), "recorded: {:?}", m.status());
+    fs::remove_dir(data.join("sync.lock")).unwrap();
+    m.sync().unwrap();
+    assert_eq!(m.status().error, None, "a good sync clears it");
+}

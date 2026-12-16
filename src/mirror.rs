@@ -320,7 +320,7 @@ impl Mirror {
     /// Copy what each side lacks to the other, waiting for another sync of
     /// this device to finish. The status is updated.
     pub fn sync(&self) -> Result<Report, String> {
-        let _lock = self.lock()?;
+        let _lock = self.lock().inspect_err(|e| self.record_error(e))?;
         self.sync_locked(true)
     }
 
@@ -329,14 +329,18 @@ impl Mirror {
         match DirLock::try_exclusive(&self.state, &self.sync_lock) {
             Ok(Some(_lock)) => Some(self.sync_locked(true)),
             Ok(None) => None,
-            Err(e) => Some(Err(e.to_string())),
+            Err(e) => {
+                // A lock that cannot be taken stops every sync: said, not silent.
+                self.record_error(&e.to_string());
+                Some(Err(e.to_string()))
+            }
         }
     }
 
     /// Only bring the shared side's new files here (before a write: this
     /// device's own files from an earlier install keep `seq` right).
     pub fn pull(&self) -> Result<Report, String> {
-        let _lock = self.lock()?;
+        let _lock = self.lock().inspect_err(|e| self.record_error(e))?;
         self.sync_locked(false)
     }
 
