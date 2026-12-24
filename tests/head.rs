@@ -1,5 +1,5 @@
-//! Heads (spec §21): few growing files on the shared side, the detail kept
-//! on its device, nothing lost whatever happens.
+//! Heads (spec §21): one compressed file per month and device on the shared
+//! side, the detail kept on its device, nothing lost whatever happens.
 
 mod common;
 
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use sync_files::head::{self, HEAD_MAX, head_rel, is_head};
+use sync_files::head::{self, compress, expand, head_rel, is_head, next_month, shared_rel};
 use sync_files::{Journal, Mirror, Own, Policy, Shared};
 
 #[derive(serde::Deserialize)]
@@ -23,6 +23,19 @@ fn line(dev: &str, seq: u32, pad: usize) -> String {
         "{{\"id\":\"{dev}-{seq}\",\"device\":\"{dev}\",\"seq\":{seq},\"pad\":\"{}\"}}",
         "x".repeat(pad)
     )
+}
+
+/// The head of the month of the test files (`rel_of`), and the next one.
+const NOW: u32 = 202_612;
+const NEXT: u32 = 202_701;
+
+/// What a device alone in the folder has there.
+fn shared_of(dev: &str) -> Vec<PathBuf> {
+    [NOW, NEXT].map(|m| shared_rel(&head_rel(dev, m))).to_vec()
+}
+
+fn there(drive: &Path) -> Vec<PathBuf> {
+    sync_files::files::shared_files(drive).into_keys().collect()
 }
 
 fn write_ev(data: &Path, dev: &str, seq: u32) -> PathBuf {
@@ -57,16 +70,56 @@ fn eager() -> Policy {
 
 #[test]
 fn names_of_heads() {
-    assert!(is_head(&head_rel("mac", 1)));
-    assert_eq!(head::number(&head_rel("mac", 12345)), Some(12345));
+    let h = head_rel("mac", NOW);
+    assert_eq!(h, Path::new("journal/mac/head-202612.jsonl"));
+    assert_eq!(head::month(&h), Some(NOW));
+    assert_eq!(head::of_shared(&shared_rel(&h)), Some(h));
+    assert_eq!((next_month(202_611), next_month(NOW)), (NOW, NEXT));
     for no in [
-        "journal/mac/head-0001~8601ec8c.jsonl",
-        "journal/mac/head-0001 (1).jsonl",
-        "journal/mac/head-1.jsonl",
-        "journal/mac/sub/head-0001.jsonl",
+        "journal/mac/head-202612~8601ec8c.jsonl",
+        "journal/mac/head-202612 (1).jsonl",
+        "journal/mac/head-0001.jsonl",
+        "journal/mac/head-202613.jsonl",
+        "journal/mac/sub/head-202612.jsonl",
         "journal/mac/pack-000001-8601ec8c.jsonl",
     ] {
         assert!(!is_head(Path::new(no)), "{no}");
+        assert!(
+            head::of_shared(&shared_rel(Path::new(no))).is_none(),
+            "{no}"
+        );
+    }
+}
+
+#[test]
+fn compressed_heads_are_whole_or_said_not_to_be() {
+    let text: Vec<u8> = (0..500)
+        .flat_map(|i| format!("{}\n", line("a", i, 9)).into_bytes())
+        .collect();
+    let z = compress(&text, 0).unwrap();
+    assert!(z.len() * 3 < text.len());
+    assert_eq!(expand(&z), (text.clone(), true));
+    assert_eq!(expand(&compress(b"", 0).unwrap()), (vec![], true));
+    // Never the length of the content it replaces.
+    let longer = compress(&text, z.len() as u64).unwrap();
+    assert!(longer.len() > z.len());
+    assert_eq!(expand(&longer), (text.clone(), true));
+    // Nor that of a text a little shorter or longer.
+    let lengths: BTreeSet<usize> = (0..300)
+        .map(|n| compress(&text[..text.len() - n], 0).unwrap().len())
+        .collect();
+    assert_eq!(lengths.len(), 300);
+    // Cut in the padding, it is whole all the same.
+    let data = z.iter().rposition(|b| *b != 0).unwrap() + 1;
+    for cut in [0, 1, 20, data / 2, data - 1] {
+        let (part, whole) = expand(&z[..cut]);
+        assert!(!whole && text.starts_with(&part), "{cut}");
+    }
+    for at in (0..z.len()).step_by(7) {
+        let mut bad = z.clone();
+        bad[at] ^= 4;
+        let (part, whole) = expand(&bad);
+        assert!(!whole || part == text, "byte {at}");
     }
 }
 
@@ -80,10 +133,10 @@ fn many_writes_make_one_shared_file_and_keep_their_detail() {
         write_ev(&a, "a", i);
         ma.sync().unwrap();
     }
-    assert_eq!(names(&drive), vec![head_rel("a", 1)]);
+    assert_eq!(there(&drive), shared_of("a"));
     assert_eq!(names(&a).len(), 31, "the small files stay on their device");
     mb.sync().unwrap();
-    assert_eq!(names(&b), vec![head_rel("a", 1)]);
+    assert_eq!(names(&b), vec![head_rel("a", NOW)]);
     assert_eq!(ids(&b), ids(&a));
     // The head grows, the other device follows; then nothing moves.
     write_ev(&a, "a", 31);
@@ -110,36 +163,70 @@ fn the_small_files_and_packs_already_shared_are_filed_away() {
     let ma = old.heads(true);
     let r = ma.sync().unwrap();
     assert_eq!(r.removed_there.len(), 5);
-    assert_eq!(names(&drive), vec![head_rel("a", 1)]);
+    assert_eq!(there(&drive), shared_of("a"));
     assert_eq!(names(&a).len(), 6);
     assert_eq!(ma.the_safe().kept().len(), 5);
     mb.sync().unwrap();
-    assert_eq!(names(&b), vec![head_rel("a", 1)]);
+    assert_eq!(names(&b), vec![head_rel("a", NOW)]);
     assert_eq!(ids(&b).len(), 5);
     // Then its own detail goes into a pack, that stays here.
     Journal::new(&a, &a).pack("a", &eager()).unwrap();
     ma.sync().unwrap();
     assert_eq!(names(&a).len(), 2, "{:?}", names(&a));
-    assert_eq!(names(&drive), vec![head_rel("a", 1)]);
+    assert_eq!(there(&drive), shared_of("a"));
     assert_eq!(ids(&a).len(), 5);
 }
 
 #[test]
-fn a_full_head_is_left_and_the_next_one_starts() {
-    let root = tmp("head_roll");
+fn each_month_has_its_head_and_the_next_one_is_there_before() {
+    let root = tmp("head_months");
     let drive = drive(&root);
     let (a, ma) = dev(&root, "a", &drive);
-    for i in 1..=5 {
-        write_event(&a, "a", i, &line("a", i, HEAD_MAX / 2));
+    let (b, mb) = dev(&root, "b", &drive);
+    let put_ev = |day: &str, seq: u32| {
+        let rel = PathBuf::from(format!("journal/a/{day}T120000000Z-{seq:06}.jsonl"));
+        put(&a, &rel, format!("{}\n", line("a", seq, 5)).as_bytes());
+    };
+    put_ev("20261130", 1);
+    put_ev("20261201", 2);
+    ma.sync().unwrap();
+    let months = [202_611, NOW, NEXT].map(|m| shared_rel(&head_rel("a", m)));
+    assert_eq!(there(&drive), months);
+    mb.sync().unwrap();
+    let november = fs::read(drive.join(&months[0])).unwrap();
+    // January: a file every device knows already.
+    put_ev("20270102", 3);
+    let r = ma.sync().unwrap();
+    assert_eq!(r.pushed, vec![head_rel("a", NEXT)]);
+    assert_eq!(mb.sync().unwrap().pulled, vec![head_rel("a", NEXT)]);
+    assert_eq!(ids(&b).len(), 3);
+    assert_eq!(fs::read(drive.join(&months[0])).unwrap(), november);
+    assert_eq!(there(&drive).len(), 4, "and February's");
+    assert!(!ma.sync().unwrap().changed() && !mb.sync().unwrap().changed());
+    assert_eq!(mb.compare().unwrap(), Default::default());
+}
+
+#[test]
+fn the_numbered_heads_of_0_2_go_into_the_months() {
+    let root = tmp("head_v02");
+    let drive = drive(&root);
+    let (a, ma) = dev(&root, "a", &drive);
+    let (b, mb) = dev(&root, "b", &drive);
+    let mut all = Vec::new();
+    for i in 1..=4 {
+        write_ev(&a, "a", i);
+        all.extend(format!("{}\n", line("a", i, 5)).into_bytes());
+    }
+    for side in [&a, &b, &drive] {
+        put(side, Path::new("journal/a/head-0001.jsonl"), &all);
     }
     ma.sync().unwrap();
-    let shared = names(&drive);
-    assert_eq!(shared.len(), 5, "{shared:?}");
-    let first = fs::read(drive.join(head_rel("a", 1))).unwrap();
-    write_ev(&a, "a", 6);
-    let r = ma.sync().unwrap();
-    assert_eq!(r.pushed, vec![head_rel("a", 5)], "only the last one again");
-    assert_eq!(fs::read(drive.join(head_rel("a", 1))).unwrap(), first);
+    mb.sync().unwrap();
+    ma.sync().unwrap();
+    assert_eq!(there(&drive), shared_of("a"));
+    assert_eq!(names(&b), vec![head_rel("a", NOW)]);
+    assert_eq!(names(&a).len(), 5, "the detail and the month");
+    assert_eq!((ids(&a).len(), ids(&b).len()), (4, 4));
 }
 
 #[test]
@@ -170,41 +257,59 @@ fn a_reinstalled_device_continues_its_seq_and_its_head() {
     mb.sync().unwrap();
     assert_eq!(ids(&a).len(), 4);
     assert_eq!(ids(&b), ids(&a));
-    assert_eq!(names(&drive), vec![head_rel("a", 1)]);
+    assert_eq!(there(&drive), shared_of("a"));
     assert!(mb.status().diverged.is_empty());
 }
 
 #[test]
-fn a_shared_head_cut_deleted_or_overwritten_is_repaired() {
+fn a_shared_head_cut_damaged_deleted_or_overwritten_is_repaired() {
     let root = tmp("head_repair");
     let drive = drive(&root);
     let (a, ma) = dev(&root, "a", &drive);
     let (b, mb) = dev(&root, "b", &drive);
-    for i in 1..=4 {
+    for i in 1..=40 {
         write_ev(&a, "a", i);
     }
     ma.sync().unwrap();
     mb.sync().unwrap();
-    let shared = drive.join(head_rel("a", 1));
+    let shared = drive.join(shared_rel(&head_rel("a", NOW)));
     let whole = fs::read(&shared).unwrap();
-    // Its owner is gone for good: another device repairs it.
-    fs::write(&shared, &whole[..whole.len() / 2]).unwrap();
-    mb.sync().unwrap();
-    assert_ne!(fs::read(&shared).unwrap(), whole, "maybe being written");
-    age(&shared);
-    mb.sync().unwrap();
-    assert_eq!(fs::read(&shared).unwrap(), whole);
+    let text = expand(&whole).0;
+    let good = || expand(&fs::read(&shared).unwrap()) == (text.clone(), true);
+    let mut flipped = whole.clone();
+    // In the data: padding follows it.
+    let data = whole.iter().rposition(|b| *b != 0).unwrap() + 1;
+    flipped[data / 2] ^= 4;
+    flipped.push(0); // another length: seen
+    for bad in [&whole[..data / 2], &flipped] {
+        // Its owner is gone for good: another device repairs it.
+        fs::write(&shared, bad).unwrap();
+        mb.sync().unwrap();
+        assert!(!good(), "maybe being written");
+        age(&shared);
+        mb.sync().unwrap();
+        assert!(good());
+        // Its owner does so at once.
+        fs::write(&shared, bad).unwrap();
+        ma.sync().unwrap();
+        assert!(good());
+        assert_eq!((ids(&a).len(), ids(&b).len()), (40, 40));
+    }
     fs::remove_file(&shared).unwrap();
     mb.sync().unwrap();
-    assert_eq!(fs::read(&shared).unwrap(), whole);
-    // Its owner does so at once.
-    fs::write(&shared, &whole[..whole.len() / 2]).unwrap();
+    assert!(good());
+    // A new device meets a damaged head: nothing taken from it, then all.
+    fs::write(&shared, &flipped).unwrap();
+    let (c, mc) = dev(&root, "c", &drive);
+    assert_eq!(mc.sync().unwrap().waiting, 1);
+    assert_eq!(ids(&c).len(), 0);
     ma.sync().unwrap();
-    assert_eq!(fs::read(&shared).unwrap(), whole);
+    mc.sync().unwrap();
+    assert_eq!(ids(&c).len(), 40);
     // Other content: nobody loses an event, and it settles.
-    fs::write(&shared, b"{\"id\":\"z\"}\n").unwrap();
+    fs::write(&shared, compress(b"{\"id\":\"z\"}\n", 0).unwrap()).unwrap();
     mb.sync().unwrap();
-    assert_eq!(ids(&b).len(), 5);
+    assert_eq!(ids(&b).len(), 41);
     for _ in 0..3 {
         ma.sync().unwrap();
         mb.sync().unwrap();
@@ -214,33 +319,32 @@ fn a_shared_head_cut_deleted_or_overwritten_is_repaired() {
 }
 
 #[test]
-fn an_older_version_and_a_new_one_do_not_fight() {
+fn a_device_without_heads_and_one_with_do_not_fight() {
     let root = tmp("head_mixed");
     let drive = drive(&root);
-    let (a, old_a) = device(&root, "a", &drive);
-    let (b, old_b) = device(&root, "b", &drive);
+    let (a, plain_a) = device(&root, "a", &drive);
+    let (b, mb) = device(&root, "b", &drive);
     for i in 1..=4 {
         write_ev(&a, "a", i);
         write_ev(&b, "b", i);
     }
     for _ in 0..2 {
-        old_a.sync().unwrap();
-        old_b.sync().unwrap();
+        plain_a.sync().unwrap();
+        mb.sync().unwrap();
     }
-    let ma = old_a.heads(true);
+    let ma = plain_a.heads(true);
     ma.sync().unwrap();
-    // The older version puts the files back; they are not removed again.
+    // The other puts the files back; they are not removed again.
     let mut moves = 0;
     for _ in 0..6 {
-        moves += usize::from(old_b.sync().unwrap().changed());
-        let r = ma.sync().unwrap();
-        moves += r.removed_there.len();
+        moves += usize::from(mb.sync().unwrap().pushed.len() > 1);
+        moves += ma.sync().unwrap().removed_there.len();
     }
     assert!(moves <= 1, "{moves}");
     write_ev(&a, "a", 5);
     write_ev(&b, "b", 5);
     ma.sync().unwrap();
-    old_b.sync().unwrap();
+    mb.sync().unwrap();
     ma.sync().unwrap();
     assert_eq!(ids(&a).len(), 10);
     assert_eq!(ids(&b), ids(&a));
@@ -301,10 +405,34 @@ fn a_listing_with_old_lengths_does_not_hide_new_events() {
     }
     ma.sync().unwrap();
     assert_eq!(ids(&a), ids(&b));
-    assert_eq!(mem.names().len(), 2);
+    assert_eq!(mem.names().len(), 4, "two heads each");
     let writes = mem.writes.load(Ordering::Relaxed);
     mb.sync().unwrap();
     assert_eq!(mem.writes.load(Ordering::Relaxed), writes, "nothing sent");
+}
+
+#[test]
+fn a_listing_that_hides_a_new_head_is_said() {
+    let root = tmp("head_hidden");
+    let mem = Arc::new(Mem::default());
+    let (a, ma) = through(&mem, &root, "a");
+    let b = root.join("b");
+    let mb = Mirror::with_shared(Arc::new(Stale(mem.clone(), Default::default())), &b)
+        .own(Own::new("b", &b, "journal.lock"))
+        .heads(true);
+    write_ev(&a, "a", 1);
+    ma.sync().unwrap();
+    assert!(mb.sync().unwrap().hidden.is_empty());
+    let next = shared_rel(&head_rel("a", NEXT));
+    let kept = mem.files.lock().unwrap().remove(&next).unwrap();
+    let mb = Mirror::with_shared(Arc::new(Stale(mem.clone(), Default::default())), &b)
+        .own(Own::new("b", &b, "journal.lock"))
+        .heads(true);
+    assert_eq!(mb.sync().unwrap().hidden, vec![head_rel("a", NEXT)]);
+    assert_eq!(mb.status().hidden.len(), 1);
+    mem.set(&next, &kept);
+    mb.sync().unwrap();
+    assert!(mb.status().hidden.is_empty());
 }
 
 #[test]
@@ -423,7 +551,8 @@ fn run(seed: u64) {
         }
     }
     *mem.faults() = Faults::default();
-    for _ in 0..5 {
+    // The files the older version puts back go once per device.
+    for _ in 0..10 {
         for (n, _, m) in &devs {
             m.sync().unwrap_or_else(|e| panic!("seed {seed}: {n}: {e}"));
         }

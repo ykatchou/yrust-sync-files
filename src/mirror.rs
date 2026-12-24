@@ -19,7 +19,7 @@
 
 use crate::error::{Error, Fails};
 use crate::files::{self, JOURNAL_DIR, beside, read, write};
-use crate::head::{self, Lines};
+use crate::head::{self, Lines, Seen};
 use crate::lock::DirLock;
 use crate::pack::{self, Check, Coverage};
 use crate::safe::{Safe, Trace};
@@ -52,6 +52,11 @@ pub struct Status {
     /// (nothing is removed on their word).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unverified: Vec<String>,
+    /// Heads (§21) that must exist on the shared side but that its listing
+    /// does not show yet: another device's new events may be missing until
+    /// the provider refreshes (opening the folder in its app does it).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<String>,
 }
 
 /// What one sync did (relative paths, `journal/<device>/<file>`).
@@ -68,6 +73,8 @@ pub struct Report {
     pub removed_there: Vec<PathBuf>,
     /// Packs whose whole copy does not hold what it lists.
     pub unverified: Vec<PathBuf>,
+    /// Heads the listing should show and does not (see [`Status::hidden`]).
+    pub hidden: Vec<PathBuf>,
 }
 
 impl Report {
@@ -84,6 +91,7 @@ impl Report {
         self.removed.extend(other.removed);
         self.removed_there.extend(other.removed_there);
         self.unverified.extend(other.unverified);
+        self.hidden.extend(other.hidden);
     }
 }
 
@@ -167,10 +175,47 @@ impl Own {
 
 type Messages = Arc<dyn Fn(&Error) -> String + Send + Sync>;
 
+/// The heads last seen the same on both sides (in the state folder).
+const SEEN: &str = "sync-heads.json";
+
 /// The journal files of each side of a sync: relative path → length.
 struct Sides {
     here: BTreeMap<PathBuf, u64>,
+    /// Heads aside.
     there: BTreeMap<PathBuf, u64>,
+    /// The heads there, by their name here: length, compressed.
+    heads: BTreeMap<PathBuf, u64>,
+    seen: Seen,
+}
+
+impl Sides {
+    fn new(here: BTreeMap<PathBuf, u64>, all: BTreeMap<PathBuf, u64>, seen: Seen) -> Self {
+        let mut there = BTreeMap::new();
+        let mut heads = BTreeMap::new();
+        for (rel, n) in all {
+            match head::of_shared(&rel) {
+                Some(h) => drop(heads.insert(h, n)),
+                // A conflict copy of a compressed head: no journal file.
+                None if rel.extension().is_none_or(|x| x != "jsonl") => {}
+                None => drop(there.insert(rel, n)),
+            }
+        }
+        Self {
+            here,
+            there,
+            heads,
+            seen,
+        }
+    }
+
+    /// The head `rel` was last seen the same on both sides, and neither
+    /// copy changed since.
+    fn in_step(&self, rel: &Path) -> bool {
+        let here = self.here.get(rel).copied().unwrap_or(0);
+        self.heads
+            .get(rel)
+            .is_some_and(|n| self.seen.get(rel) == Some((*n, here)))
+    }
 }
 
 /// The lines of the heads of each device folder, read once per sync and per
@@ -195,7 +240,10 @@ impl Held {
             .or_insert_with(|| {
                 let mut lines = Lines::new();
                 for (rel, _) in heads {
-                    let bytes = m.shared.read(rel).ok()?;
+                    let bytes = m.shared.read(&head::shared_rel(rel)).ok()?;
+                    let (bytes, true) = head::expand(&bytes) else {
+                        return None;
+                    };
                     lines.extend(head::whole_lines(&bytes).map(<[u8]>::to_vec));
                 }
                 Some(lines)
@@ -293,8 +341,8 @@ impl Mirror {
         self
     }
 
-    /// Share this device's events through its heads (§21): a few files that
-    /// only grow, instead of one per write. The small files stay here; those
+    /// Share this device's events through its heads (§21): one file per
+    /// month that only grows, compressed, instead of one per write. The small files stay here; those
     /// the heads hold leave the shared side (once, into the attic). Heads of
     /// other devices are read whatever this says. Not for a journal also
     /// shared through a cloud API ([`crate::sync_remote`] leaves heads out).
@@ -442,6 +490,7 @@ impl Mirror {
                     }
                     s.diverged = r.diverged.iter().map(|p| p.display().to_string()).collect();
                     s.unverified = unverified;
+                    s.hidden = r.hidden.iter().map(|p| files::rel_text(p)).collect();
                 })
             }
             Err(e) => {
@@ -471,14 +520,14 @@ impl Mirror {
     ) -> crate::Result<()> {
         let sh = self.shared.as_ref();
         files::own_root(&self.data)?;
-        let mut sides = Sides {
-            here: files::files(&self.data, only),
-            there: sh
-                .files()?
+        let mut sides = Sides::new(
+            files::files(&self.data, only),
+            sh.files()?
                 .into_iter()
                 .filter(|(k, _)| only.is_none_or(|o| k.starts_with(o)))
                 .collect(),
-        };
+            self.seen(),
+        );
         // A file that fails is skipped, the others still travel (§6).
         let mut fails = Fails::default();
         let rels: BTreeSet<PathBuf> = sides
@@ -504,7 +553,15 @@ impl Mirror {
                 Some((Check::Partial, _)) | None => {}
             }
         }
-        self.sync_heads(push, only, &mut sides, &mut fails, report)?;
+        let before = sides.seen.clone();
+        let done = self.sync_heads(push, only, &mut sides, &mut fails, report);
+        if sides.seen != before
+            && let Ok(json) = serde_json::to_vec(&sides.seen)
+        {
+            // Only a memory: without it, the heads are compared again.
+            let _ = files::write_atomic(&self.state.join(SEEN), &json);
+        }
+        done?;
         let heads = self.heads && push && only.is_none();
         let mut held = Held::default();
         for rel in rels.iter().filter(|r| !head::is_head(r)) {
@@ -544,6 +601,18 @@ impl Mirror {
         own.is_some_and(|f| rel.starts_with(f))
     }
 
+    fn seen(&self) -> Seen {
+        let folder = self.folder.display().to_string();
+        std::fs::read(self.state.join(SEEN))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Seen>(&b).ok())
+            .filter(|s| s.folder == folder)
+            .unwrap_or(Seen {
+                folder,
+                ..Default::default()
+            })
+    }
+
     /// The heads of both sides, first: other devices' brought here, this
     /// device's completed with what it wrote, then sent.
     fn sync_heads(
@@ -557,8 +626,8 @@ impl Mirror {
         let all: BTreeSet<PathBuf> = sides
             .here
             .keys()
-            .chain(sides.there.keys())
             .filter(|r| head::is_head(r))
+            .chain(sides.heads.keys())
             .cloned()
             .collect();
         let mut own_failed = false;
@@ -569,6 +638,9 @@ impl Mirror {
                 own_failed = true;
             }
         }
+        if self.shared.stale_lengths() && only.is_none() {
+            self.look_for_hidden(sides, report);
+        }
         let Some(own) = self.own.as_ref().filter(|_| push && only.is_none()) else {
             return Ok(());
         };
@@ -576,27 +648,72 @@ impl Mirror {
             return Ok(());
         };
         // Not built on a copy of ours that could not be read.
-        if self.heads && !own_failed && crate::journal::valid_device(&device) {
-            let taken = sides.there.keys().filter(|r| r.starts_with(&folder));
-            let taken = taken.filter_map(|r| head::number(r)).max().unwrap_or(0);
+        if own_failed || !crate::journal::valid_device(&device) {
+            return Ok(());
+        }
+        if self.heads {
             let _own = own.guard(&folder)?;
-            for (rel, len) in head::build(&self.data, &device, taken)? {
+            for (rel, len) in head::build(&self.data, &device)? {
                 sides.here.insert(rel, len);
             }
         }
-        for (rel, len) in head::in_folder(&sides.here, &folder) {
-            if sides.there.get(&rel) == Some(&len) || fails.failed(&rel) {
+        let mine = head::in_folder(&sides.here, &folder);
+        for (rel, _) in &mine {
+            if sides.in_step(rel) || fails.failed(rel) {
                 continue;
             }
             // Ours alone to write: no need to wait for a copy to settle.
-            let done = read(&self.data.join(&rel))
-                .and_then(|b| self.shared.write(&rel, &b).map(|()| b.len() as u64));
-            if let Some(n) = fails.file(&rel, done)? {
-                sides.there.insert(rel.clone(), n);
-                report.pushed.push(rel);
+            let done = read(&self.data.join(rel)).and_then(|b| self.send_head(rel, &b, sides));
+            if fails.file(rel, done)?.is_some() {
+                report.pushed.push(rel.clone());
+            }
+        }
+        // The next month's, empty, long before it is needed: a provider may
+        // take hours to list a new file, and shows at once what is added to
+        // one it knows.
+        if self.heads
+            && let Some(last) = mine.iter().filter_map(|(r, _)| head::month(r)).max()
+        {
+            let next = head::head_rel(&device, head::next_month(last));
+            // Made once where the listing may not show it yet.
+            let made = self.shared.stale_lengths() && sides.seen.get(&next).is_some();
+            if !sides.heads.contains_key(&next) && !made {
+                let done = self.send_head(&next, b"", sides);
+                fails.file(&next, done)?;
             }
         }
         Ok(())
+    }
+
+    /// Write the head `rel` on the shared side.
+    fn send_head(&self, rel: &Path, text: &[u8], sides: &mut Sides) -> crate::Result<()> {
+        let there = sides.heads.get(rel).copied().unwrap_or(0);
+        let seen = sides.seen.get(rel).map_or(0, |(n, _)| n);
+        let bytes = head::compress(text, there.max(seen))?;
+        self.shared.write(&head::shared_rel(rel), &bytes)?;
+        let n = bytes.len() as u64;
+        sides.heads.insert(rel.to_path_buf(), n);
+        sides.seen.set(rel, n, text.len() as u64);
+        Ok(())
+    }
+
+    /// Each device makes its next month's head with the current one: when the
+    /// last we have of another device has no next one, the listing is old.
+    fn look_for_hidden(&self, sides: &Sides, report: &mut Report) {
+        let mut last: BTreeMap<&Path, &PathBuf> = BTreeMap::new();
+        for rel in sides.here.keys().filter(|r| head::is_head(r)) {
+            if let Some(folder) = rel.parent().filter(|_| !self.is_own(rel)) {
+                last.insert(folder, rel); // in order: the latest stays
+            }
+        }
+        for (folder, rel) in last {
+            let device = folder.file_name().unwrap_or_default().to_string_lossy();
+            let month = head::month(rel).unwrap_or_default();
+            let next = head::head_rel(&device, head::next_month(month));
+            if !sides.heads.contains_key(&next) {
+                report.hidden.push(next);
+            }
+        }
     }
 
     /// Bring one head here, and repair the shared copy of another device's.
@@ -611,67 +728,89 @@ impl Mirror {
     ) -> crate::Result<()> {
         let sh = self.shared.as_ref();
         let path = self.data.join(rel);
-        let (x, y) = (sides.here.get(rel).copied(), sides.there.get(rel).copied());
-        // The length listed may be old: the head still growing is read anyway.
-        let growing = || {
-            let folder = rel.parent().unwrap_or(rel);
-            let last = head::in_folder(&sides.there, folder)
-                .into_iter()
-                .filter_map(|(r, _)| head::number(&r))
-                .max();
-            last == head::number(rel)
-        };
-        if y.is_none() {
+        let here = sides.here.get(rel).copied();
+        if !sides.heads.contains_key(rel) {
             if push && !own {
                 let mine = read(&path)?;
-                sh.write(rel, &mine)?;
-                sides.there.insert(rel.to_path_buf(), mine.len() as u64);
+                self.send_head(rel, &mine, sides)?;
                 report.pushed.push(rel.to_path_buf());
             }
             return Ok(());
         }
-        if x == y && (own || !sh.stale_lengths() || !growing()) {
+        // The length listed may be old: the heads that may still grow are
+        // read anyway.
+        let growing = || {
+            let folder = rel.parent().unwrap_or(rel);
+            let have = head::in_folder(&sides.here, folder);
+            let last = have.iter().filter_map(|(r, _)| head::month(r)).max();
+            head::month(rel) >= last
+        };
+        if sides.in_step(rel) && (own || !sh.stale_lengths() || !growing()) {
             return Ok(());
         }
-        let theirs = sh.read(rel)?;
-        sides.there.insert(rel.to_path_buf(), theirs.len() as u64);
-        let mine = if x.is_some() {
+        let bytes = sh.read(&head::shared_rel(rel))?;
+        let there = bytes.len() as u64;
+        sides.heads.insert(rel.to_path_buf(), there);
+        let (theirs, whole) = head::expand(&bytes);
+        let mine = if here.is_some() {
             read(&path)?
         } else {
             Vec::new()
         };
-        if mine == theirs {
+        if whole && mine == theirs {
+            sides.seen.set(rel, there, mine.len() as u64);
             return Ok(());
         }
-        if mine.starts_with(&theirs) {
-            if push && !own {
-                if sh.fresh(rel) {
-                    report.waiting += 1;
-                } else {
-                    sh.write(rel, &mine)?;
-                    sides.there.insert(rel.to_path_buf(), mine.len() as u64);
-                    report.pushed.push(rel.to_path_buf());
-                }
+        // Whether ours was once the whole shared one.
+        let had = sides
+            .seen
+            .get(rel)
+            .is_some_and(|(_, n)| n > 0 && mine.len() as u64 >= n);
+        sides.seen.forget(rel);
+        let new = if mine.starts_with(&theirs) || (!whole && had) {
+            // Older, cut short or damaged there: ours goes again, once the
+            // copy settled (the owner's: at the end of `sync_heads`).
+            if own || !push || mine.is_empty() {
+                return Ok(());
+            }
+            if sh.fresh(&head::shared_rel(rel)) {
+                report.waiting += 1;
+            } else {
+                self.send_head(rel, &mine, sides)?;
+                report.pushed.push(rel.to_path_buf());
             }
             return Ok(());
-        }
-        let mut new = theirs;
-        if !new.starts_with(&mine) {
+        } else if !whole && !own {
+            // Not all here yet, or damaged: its owner or a later sync has it.
+            report.waiting += 1;
+            return Ok(());
+        } else if !whole {
+            // Reinstalled, and our former head is damaged: what can be read.
+            head::merged(&mine, &theirs)
+        } else if theirs.starts_with(&mine) {
+            sides.seen.set(rel, there, theirs.len() as u64);
+            theirs
+        } else {
             // Two contents: the owner makes one of them (a reinstall that
             // wrote before it saw its former head); elsewhere the shared one
             // is taken, ours kept beside it when it has something more.
+            head::forget();
             if own {
-                new = head::merged(&new, &mine);
+                head::merged(&theirs, &mine)
             } else {
-                let lines: Lines = head::whole_lines(&new).map(<[u8]>::to_vec).collect();
+                let lines: Lines = head::whole_lines(&theirs).map(<[u8]>::to_vec).collect();
                 if !head::whole_lines(&mine).all(|l| lines.contains(l)) {
                     let kept = beside(rel, &mine);
                     write(&self.data, &self.data.join(&kept), &mine)?;
                     sides.here.insert(kept, mine.len() as u64);
                     report.diverged.push(rel.to_path_buf());
                 }
+                sides.seen.set(rel, there, theirs.len() as u64);
+                theirs
             }
-            head::forget();
+        };
+        if new == mine {
+            return Ok(());
         }
         let _own = self.guard(rel)?;
         write(&self.data, &path, &new)?;
@@ -687,7 +826,7 @@ impl Mirror {
             return false;
         };
         let heads = head::in_folder(&sides.here, folder);
-        if heads.is_empty() || heads.iter().any(|(h, n)| sides.there.get(h) != Some(n)) {
+        if heads.is_empty() || heads.iter().any(|(h, _)| !sides.in_step(h)) {
             return false;
         }
         let path = self.data.join(rel);
@@ -780,7 +919,9 @@ impl Mirror {
             report.removed_there.push(rel.to_path_buf());
         }
         let own = self.is_own(rel);
-        if own && !cover.listed(rel, sides.here.get(rel).copied().unwrap_or(0)) {
+        // A numbered head of 0.2 is no detail: the months' hold its lines.
+        let detail = own && !head::is_numbered(rel);
+        if detail && !cover.listed(rel, sides.here.get(rel).copied().unwrap_or(0)) {
             return Ok(());
         }
         let bytes = read(&self.data.join(rel))?;
@@ -790,7 +931,7 @@ impl Mirror {
                 .into_iter()
                 .any(|p| read(&self.data.join(p)).is_ok_and(|b| pack::verify(&b).is_some()))
         };
-        if (own && !packed()) || !both(&bytes) {
+        if (detail && !packed()) || !both(&bytes) {
             return Ok(());
         }
         safe.keep(rel, &bytes)?;
@@ -985,23 +1126,37 @@ impl Mirror {
         self.reachable()?;
         let here = files::files(&self.data, None);
         let there = self.shared.files().map_err(|e| self.text(&e))?;
-        let sides = Sides { here, there };
+        let sides = Sides::new(here, there, self.seen());
         let mut held = Held::default();
-        // What the heads carry is not missing there (§21).
+        // What the heads carry is not missing there; an empty head, made
+        // ahead of its month, is not missing here (§21).
+        let heads_here = || sides.here.keys().filter(|k| head::is_head(k));
         let only_here = sides
             .here
             .keys()
-            .filter(|k| !sides.there.contains_key(*k))
+            .filter(|k| !head::is_head(k) && !sides.there.contains_key(*k))
             .filter(|k| !(self.heads && self.held(k, &sides, &mut held)))
-            .count();
-        let Sides { here, there } = sides;
+            .count()
+            + heads_here()
+                .filter(|k| !sides.heads.contains_key(*k))
+                .count();
+        let made_ahead = |k: &Path| sides.seen.get(k).is_some_and(|(_, n)| n == 0);
+        let Sides { here, there, .. } = &sides;
         Ok(Compare {
             only_here,
-            only_there: there.keys().filter(|k| !here.contains_key(*k)).count(),
+            only_there: there.keys().filter(|k| !here.contains_key(*k)).count()
+                + sides
+                    .heads
+                    .keys()
+                    .filter(|k| !here.contains_key(*k) && !made_ahead(k))
+                    .count(),
             differ: here
                 .iter()
                 .filter(|(k, n)| there.get(*k).is_some_and(|m| m != *n))
-                .count(),
+                .count()
+                + heads_here()
+                    .filter(|k| sides.heads.contains_key(*k) && !sides.in_step(k))
+                    .count(),
         })
     }
 }

@@ -14,8 +14,8 @@ pub trait Shared: Send + Sync {
     fn describe(&self) -> String;
     /// It can be used now (it exists, it is still granted): a sync never creates it.
     fn reachable(&self) -> Result<()>;
-    /// Its journal files (`journal/**/*.jsonl`, hidden and empty ones aside):
-    /// relative path → length.
+    /// Its journal files (`journal/**/*.jsonl`, and the compressed heads,
+    /// `*.jsonl.xz`, §21; hidden and empty ones aside): relative path → length.
     fn files(&self) -> Result<BTreeMap<PathBuf, u64>>;
     fn read(&self, rel: &Path) -> Result<Vec<u8>>;
     /// Write a whole file (its folders made inside the root), replacing it.
@@ -61,7 +61,7 @@ impl Shared for FsShared {
         }
     }
     fn files(&self) -> Result<BTreeMap<PathBuf, u64>> {
-        Ok(files::files(&self.0, None))
+        Ok(files::shared_files(&self.0))
     }
     fn read(&self, rel: &Path) -> Result<Vec<u8>> {
         files::read(&self.0.join(rel))

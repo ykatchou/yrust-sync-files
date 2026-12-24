@@ -3,8 +3,9 @@
 //! so that a load reads one file plus the new ones instead of opening every
 //! journal file — what made loading grow with every write.
 //!
-//! Format: a first line `yrust-sync-files cache 1`, then one record per
-//! file, `F <length> <path>\n<bytes>\n`. A file is taken from the cache when
+//! Format: an `.xz` file (each write adds a stream) of a first line
+//! `yrust-sync-files cache 1`, then one record per file,
+//! `F <length> <path>\n<bytes>\n`. A file is taken from the cache when
 //! its path and length are the same as on disk (journal files never change,
 //! they may only be completed); otherwise it is read and the cache updated —
 //! by appending, or rewritten whole when it holds files gone or changed. A
@@ -13,6 +14,7 @@
 //! for the next load.
 
 use crate::files;
+use crate::head;
 use crate::lock::DirLock;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -32,7 +34,10 @@ pub fn read_files(root: &Path, cache: Option<&Path>) -> Vec<(PathBuf, Vec<u8>)> 
             .filter_map(|rel| Some((rel.clone(), fs::read(root.join(&rel)).ok()?)))
             .collect();
     };
-    let (mut cached, intact) = parse(&fs::read(cache).unwrap_or_default());
+    let raw = fs::read(cache).unwrap_or_default();
+    let (text, whole) = head::expand(&raw);
+    let (mut cached, parsed) = parse(&text);
+    let intact = parsed && (whole || raw.is_empty());
     let mut out = Vec::with_capacity(listed.len());
     let mut new = Vec::new();
     let mut stale = !intact;
@@ -64,7 +69,9 @@ pub fn read_files(root: &Path, cache: Option<&Path>) -> Vec<(PathBuf, Vec<u8>)> 
                 for (rel, b) in &out {
                     record(&mut all, rel, b);
                 }
-                files::write_atomic(cache, &all)
+                head::compress(&all, 0)
+                    .map_err(std::io::Error::other)
+                    .and_then(|z| files::write_atomic(cache, &z))
             } else {
                 append(cache, new.iter().map(|i| &out[*i]))
             };
@@ -94,7 +101,7 @@ fn append<'a>(
         fs::create_dir_all(dir)?;
     }
     let mut f = OpenOptions::new().create(true).append(true).open(cache)?;
-    f.write_all(&buf)
+    f.write_all(&head::compress(&buf, 0).map_err(std::io::Error::other)?)
 }
 
 /// The records of a cache file (the last one of a path wins), and whether

@@ -18,6 +18,7 @@ name = "sync_files"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
+lzma-rust2 = "0.27.0"
 
 # flock: the standard library's file lock is not implemented on Android.
 [target.'cfg(unix)'.dependencies]

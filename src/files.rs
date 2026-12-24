@@ -16,9 +16,8 @@ pub const JOURNAL_DIR: &str = "journal";
 /// being written by the sync app: left alone until the next sync (§6).
 pub const FRESH: Duration = Duration::from_secs(30);
 
-/// Every `*.jsonl` under `<root>/journal`, sorted (hidden ones included:
-/// a reader may want them; `files` leaves them out).
-pub fn journal_files(root: &Path) -> Vec<PathBuf> {
+/// Every file under `<root>/journal` whose name `keep` takes, sorted.
+fn walk(root: &Path, keep: fn(&str) -> bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.join(JOURNAL_DIR)];
     while let Some(dir) = stack.pop() {
@@ -29,7 +28,7 @@ pub fn journal_files(root: &Path) -> Vec<PathBuf> {
             let p = e.path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.extension().is_some_and(|x| x == "jsonl") {
+            } else if keep(&e.file_name().to_string_lossy()) {
                 out.push(p);
             }
         }
@@ -38,12 +37,30 @@ pub fn journal_files(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Every `*.jsonl` under `<root>/journal`, sorted (hidden ones included:
+/// a reader may want them; `files` leaves them out).
+pub fn journal_files(root: &Path) -> Vec<PathBuf> {
+    walk(root, |n| n.ends_with(".jsonl") && n != ".jsonl")
+}
+
 /// Journal files under `root` (`journal/**/*.jsonl`, hidden and empty ones
 /// aside; only those under `only` when given): relative path → length.
 pub fn files(root: &Path, only: Option<&Path>) -> BTreeMap<PathBuf, u64> {
-    journal_files(root)
+    let mut found = journal_files(root);
+    found.retain(|p| only.is_none_or(|o| p.starts_with(root.join(o))));
+    lengths(root, found)
+}
+
+/// The journal files of a shared folder: as [`files`], and the compressed
+/// heads (`*.jsonl.xz`, §21).
+pub fn shared_files(root: &Path) -> BTreeMap<PathBuf, u64> {
+    let keep = |n: &str| n.ends_with(".jsonl") || n.ends_with(".jsonl.xz");
+    lengths(root, walk(root, keep))
+}
+
+fn lengths(root: &Path, found: Vec<PathBuf>) -> BTreeMap<PathBuf, u64> {
+    found
         .into_iter()
-        .filter(|p| only.is_none_or(|o| p.starts_with(root.join(o))))
         .filter(|p| {
             !p.file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with('.'))
