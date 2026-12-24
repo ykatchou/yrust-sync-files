@@ -11,13 +11,13 @@ build:
 test *ARGS:
     cargo test {{ARGS}}
 
-# One test file: just t remote (files, lock, folder, error, mirror, remote, journal, pack, chaos)
+# One test file: just t remote (files, lock, folder, error, mirror, remote, journal, pack, head, chaos)
 t FILE *ARGS:
     cargo test --test {{FILE}} {{ARGS}}
 
 # Long random scenarios, in release: just chaos [SEEDS] [STEPS]
 chaos SEEDS="200" STEPS="300":
-    CHAOS_SEEDS={{SEEDS}} CHAOS_STEPS={{STEPS}} cargo test --release --test chaos
+    CHAOS_SEEDS={{SEEDS}} CHAOS_STEPS={{STEPS}} cargo test --release --test chaos --test head
 
 # Replay the chaos seed a failure named: just chaos-seed 17 [STEPS]
 chaos-seed SEED STEPS="100":

@@ -207,6 +207,8 @@ impl Run<'_> {
         self.list.refresh(self.remote)?;
         files::own_root(self.data)?;
         self.here = files::files(self.data, None);
+        // A head grows (§21); a remote file never does: the small files travel.
+        self.here.retain(|r, _| !crate::head::is_head(r));
         // Remote files, grouped by name (two devices may upload the same name).
         let mut by_rel: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
         for (id, (rel, size)) in &self.list.files {
@@ -220,7 +222,9 @@ impl Run<'_> {
         ordered.sort_by_key(|(r, _)| !pack::is_pack(Path::new(r.as_str())));
         let mut cover: Option<Coverage> = None;
         for (rel_s, variants) in ordered {
-            let Some(rel) = safe_rel(rel_s) else { continue };
+            let Some(rel) = safe_rel(rel_s).filter(|r| !crate::head::is_head(r)) else {
+                continue;
+            };
             let is_pack = pack::is_pack(&rel);
             if !is_pack && cover.is_none() {
                 // Every remote pack is here by now (or failed).

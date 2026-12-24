@@ -23,6 +23,12 @@ pub trait Shared: Send + Sync {
     fn exists(&self, rel: &Path) -> bool;
     /// Changed in the last 30 s: maybe still being written by the sync app.
     fn fresh(&self, rel: &Path) -> bool;
+    /// Whether [`Shared::files`] may give an old length for a file that grew
+    /// (a cloud provider listing from its cache; default: no). A sync then
+    /// reads the head each other device is filling, whatever its length (§21).
+    fn stale_lengths(&self) -> bool {
+        false
+    }
     /// Whether [`Shared::remove`] works (default: no). A store that cannot
     /// remove keeps its covered files (harmless: one more file to list), and
     /// a sync does not even read them.

@@ -20,13 +20,15 @@
 //! Nothing is ever lost: a file is never replaced by content that does not
 //! extend it, two contents under one name are both kept, the shared folder
 //! is never created by a sync, and the only removal is of a file a pack
-//! verified on both sides holds byte for byte, kept in the attic first. Errors are [`Error`]s, in English; an
+//! verified on both sides holds byte for byte (or the device's [`head`]s,
+//! line by line, on both sides), kept in the attic first. Errors are [`Error`]s, in English; an
 //! app gives its own texts with [`Mirror::messages`].
 
 pub mod cache;
 pub mod error;
 pub mod files;
 pub mod folder;
+pub mod head;
 pub mod journal;
 pub mod lock;
 pub mod mirror;

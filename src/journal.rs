@@ -92,6 +92,14 @@ fn day_of(rel: &str) -> Option<chrono::NaiveDate> {
     chrono::NaiveDate::parse_from_str(name.get(..8)?, "%Y%m%d").ok()
 }
 
+/// What numbers an event.
+#[derive(serde::Deserialize)]
+struct Numbered<'a> {
+    #[serde(borrow)]
+    device: std::borrow::Cow<'a, str>,
+    seq: u64,
+}
+
 /// A device's journal: the data folder holding `journal/`, and where its lock
 /// (and optionally its read cache) live — the device's local folder.
 #[derive(Clone, Debug)]
@@ -211,11 +219,11 @@ impl Journal {
                 continue;
             };
             for line in String::from_utf8_lossy(&bytes).lines() {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
-                    && v.get("device").and_then(|d| d.as_str()) == Some(device)
-                    && let Some(s) = v.get("seq").and_then(|s| s.as_u64())
+                // Only what is needed: a head (§21) may be long.
+                if let Ok(e) = serde_json::from_str::<Numbered>(line)
+                    && e.device == device
                 {
-                    max = max.max(s);
+                    max = max.max(e.seq);
                 }
             }
         }

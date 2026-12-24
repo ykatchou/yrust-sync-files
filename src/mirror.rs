@@ -19,6 +19,7 @@
 
 use crate::error::{Error, Fails};
 use crate::files::{self, JOURNAL_DIR, beside, read, write};
+use crate::head::{self, Lines};
 use crate::lock::DirLock;
 use crate::pack::{self, Check, Coverage};
 use crate::safe::{Safe, Trace};
@@ -172,6 +173,37 @@ struct Sides {
     there: BTreeMap<PathBuf, u64>,
 }
 
+/// The lines of the heads of each device folder, read once per sync and per
+/// side, when needed.
+#[derive(Default)]
+struct Held {
+    here: BTreeMap<PathBuf, Option<Lines>>,
+    there: BTreeMap<PathBuf, Option<Lines>>,
+}
+
+impl Held {
+    fn here(&mut self, m: &Mirror, folder: &Path, heads: &[(PathBuf, u64)]) -> Option<&Lines> {
+        self.here
+            .entry(folder.to_path_buf())
+            .or_insert_with(|| head::lines_of(&m.data, heads).ok())
+            .as_ref()
+    }
+
+    fn there(&mut self, m: &Mirror, folder: &Path, heads: &[(PathBuf, u64)]) -> Option<&Lines> {
+        self.there
+            .entry(folder.to_path_buf())
+            .or_insert_with(|| {
+                let mut lines = Lines::new();
+                for (rel, _) in heads {
+                    let bytes = m.shared.read(rel).ok()?;
+                    lines.extend(head::whole_lines(&bytes).map(<[u8]>::to_vec));
+                }
+                Some(lines)
+            })
+            .as_ref()
+    }
+}
+
 /// The sync of one data folder with one shared side.
 #[derive(Clone)]
 pub struct Mirror {
@@ -188,6 +220,7 @@ pub struct Mirror {
     messages: Option<Messages>,
     safe: Option<Safe>,
     via: String,
+    heads: bool,
 }
 
 impl std::fmt::Debug for Mirror {
@@ -222,6 +255,7 @@ impl Mirror {
             messages: None,
             safe: None,
             via: "folder".into(),
+            heads: false,
         }
     }
 
@@ -256,6 +290,16 @@ impl Mirror {
     /// How this sync is named in the trace (default `folder`).
     pub fn via(mut self, via: impl Into<String>) -> Self {
         self.via = via.into();
+        self
+    }
+
+    /// Share this device's events through its heads (§21): a few files that
+    /// only grow, instead of one per write. The small files stay here; those
+    /// the heads hold leave the shared side (once, into the attic). Heads of
+    /// other devices are read whatever this says. Not for a journal also
+    /// shared through a cloud API ([`crate::sync_remote`] leaves heads out).
+    pub fn heads(mut self, on: bool) -> Self {
+        self.heads = on;
         self
     }
 
@@ -460,7 +504,10 @@ impl Mirror {
                 Some((Check::Partial, _)) | None => {}
             }
         }
-        for rel in &rels {
+        self.sync_heads(push, only, &mut sides, &mut fails, report)?;
+        let heads = self.heads && push && only.is_none();
+        let mut held = Held::default();
+        for rel in rels.iter().filter(|r| !head::is_head(r)) {
             let lens = (sides.here.get(rel).copied(), sides.there.get(rel).copied());
             let listed = |n: Option<u64>| n.is_some_and(|n| cover.listed(rel, n));
             if listed(lens.0) || listed(lens.1) || fails.failed(rel) {
@@ -471,13 +518,292 @@ impl Mirror {
             if lens.0 == lens.1 || (lens.1.is_none() && !push) {
                 continue;
             }
+            // The heads carry it (§21).
+            if heads && lens.1.is_none() && self.held(rel, &sides, &mut held) {
+                continue;
+            }
             let done = self.copy_one(rel, lens, push, &mut sides, report);
             fails.file(rel, done)?;
         }
         if !cover.is_empty() {
             self.remove_covered(&cover, &sides, push, &mut fails, report)?;
         }
+        if heads {
+            // What a pack just filed away is not there to look at any more.
+            sides.here.retain(|r, _| !report.removed.contains(r));
+            sides.there.retain(|r, _| !report.removed_there.contains(r));
+            self.remove_held(&cover, &mut sides, &mut held, &mut fails, report)?;
+        }
         fails.end()
+    }
+
+    // ---------- Heads (§21) ----------
+
+    fn is_own(&self, rel: &Path) -> bool {
+        let own = self.own.as_ref().and_then(Own::folder);
+        own.is_some_and(|f| rel.starts_with(f))
+    }
+
+    /// The heads of both sides, first: other devices' brought here, this
+    /// device's completed with what it wrote, then sent.
+    fn sync_heads(
+        &self,
+        push: bool,
+        only: Option<&Path>,
+        sides: &mut Sides,
+        fails: &mut Fails,
+        report: &mut Report,
+    ) -> crate::Result<()> {
+        let all: BTreeSet<PathBuf> = sides
+            .here
+            .keys()
+            .chain(sides.there.keys())
+            .filter(|r| head::is_head(r))
+            .cloned()
+            .collect();
+        let mut own_failed = false;
+        for rel in &all {
+            let own = self.is_own(rel);
+            let done = self.take_head(rel, own, push, sides, report);
+            if fails.file(rel, done)?.is_none() && own {
+                own_failed = true;
+            }
+        }
+        let Some(own) = self.own.as_ref().filter(|_| push && only.is_none()) else {
+            return Ok(());
+        };
+        let (Some(device), Some(folder)) = (own.device(), own.folder()) else {
+            return Ok(());
+        };
+        // Not built on a copy of ours that could not be read.
+        if self.heads && !own_failed && crate::journal::valid_device(&device) {
+            let taken = sides.there.keys().filter(|r| r.starts_with(&folder));
+            let taken = taken.filter_map(|r| head::number(r)).max().unwrap_or(0);
+            let _own = own.guard(&folder)?;
+            for (rel, len) in head::build(&self.data, &device, taken)? {
+                sides.here.insert(rel, len);
+            }
+        }
+        for (rel, len) in head::in_folder(&sides.here, &folder) {
+            if sides.there.get(&rel) == Some(&len) || fails.failed(&rel) {
+                continue;
+            }
+            // Ours alone to write: no need to wait for a copy to settle.
+            let done = read(&self.data.join(&rel))
+                .and_then(|b| self.shared.write(&rel, &b).map(|()| b.len() as u64));
+            if let Some(n) = fails.file(&rel, done)? {
+                sides.there.insert(rel.clone(), n);
+                report.pushed.push(rel);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bring one head here, and repair the shared copy of another device's.
+    /// Ours is only pushed after it was completed (`sync_heads`).
+    fn take_head(
+        &self,
+        rel: &Path,
+        own: bool,
+        push: bool,
+        sides: &mut Sides,
+        report: &mut Report,
+    ) -> crate::Result<()> {
+        let sh = self.shared.as_ref();
+        let path = self.data.join(rel);
+        let (x, y) = (sides.here.get(rel).copied(), sides.there.get(rel).copied());
+        // The length listed may be old: the head still growing is read anyway.
+        let growing = || {
+            let folder = rel.parent().unwrap_or(rel);
+            let last = head::in_folder(&sides.there, folder)
+                .into_iter()
+                .filter_map(|(r, _)| head::number(&r))
+                .max();
+            last == head::number(rel)
+        };
+        if y.is_none() {
+            if push && !own {
+                let mine = read(&path)?;
+                sh.write(rel, &mine)?;
+                sides.there.insert(rel.to_path_buf(), mine.len() as u64);
+                report.pushed.push(rel.to_path_buf());
+            }
+            return Ok(());
+        }
+        if x == y && (own || !sh.stale_lengths() || !growing()) {
+            return Ok(());
+        }
+        let theirs = sh.read(rel)?;
+        sides.there.insert(rel.to_path_buf(), theirs.len() as u64);
+        let mine = if x.is_some() {
+            read(&path)?
+        } else {
+            Vec::new()
+        };
+        if mine == theirs {
+            return Ok(());
+        }
+        if mine.starts_with(&theirs) {
+            if push && !own {
+                if sh.fresh(rel) {
+                    report.waiting += 1;
+                } else {
+                    sh.write(rel, &mine)?;
+                    sides.there.insert(rel.to_path_buf(), mine.len() as u64);
+                    report.pushed.push(rel.to_path_buf());
+                }
+            }
+            return Ok(());
+        }
+        let mut new = theirs;
+        if !new.starts_with(&mine) {
+            // Two contents: the owner makes one of them (a reinstall that
+            // wrote before it saw its former head); elsewhere the shared one
+            // is taken, ours kept beside it when it has something more.
+            if own {
+                new = head::merged(&new, &mine);
+            } else {
+                let lines: Lines = head::whole_lines(&new).map(<[u8]>::to_vec).collect();
+                if !head::whole_lines(&mine).all(|l| lines.contains(l)) {
+                    let kept = beside(rel, &mine);
+                    write(&self.data, &self.data.join(&kept), &mine)?;
+                    sides.here.insert(kept, mine.len() as u64);
+                    report.diverged.push(rel.to_path_buf());
+                }
+            }
+            head::forget();
+        }
+        let _own = self.guard(rel)?;
+        write(&self.data, &path, &new)?;
+        sides.here.insert(rel.to_path_buf(), new.len() as u64);
+        report.pulled.push(rel.to_path_buf());
+        Ok(())
+    }
+
+    /// Whether the heads of its folder, the same on both sides, hold every
+    /// line of our file `rel`.
+    fn held(&self, rel: &Path, sides: &Sides, held: &mut Held) -> bool {
+        let (Some(len), Some(folder)) = (sides.here.get(rel), rel.parent()) else {
+            return false;
+        };
+        let heads = head::in_folder(&sides.here, folder);
+        if heads.is_empty() || heads.iter().any(|(h, n)| sides.there.get(h) != Some(n)) {
+            return false;
+        }
+        let path = self.data.join(rel);
+        if let Some(known) = head::remembered(&path, *len, &heads) {
+            return known;
+        }
+        let (Some(lines), Ok(bytes)) = (held.here(self, folder, &heads), read(&path)) else {
+            return false;
+        };
+        let ok = head::holds(lines, rel, &bytes);
+        head::remember(&path, bytes.len() as u64, &heads, ok);
+        ok
+    }
+
+    /// File away what the heads hold on both sides — read again now —, each
+    /// file kept in the attic first: from the shared side, once (a file that
+    /// came back was put there by a device that needs it: left alone); then
+    /// here, but for this device's own files, its detail: those go only when
+    /// a verified pack here holds them.
+    fn remove_held(
+        &self,
+        cover: &Coverage,
+        sides: &mut Sides,
+        held: &mut Held,
+        fails: &mut Fails,
+        report: &mut Report,
+    ) -> crate::Result<()> {
+        let rels: Vec<PathBuf> = sides
+            .here
+            .keys()
+            .filter(|r| !head::is_head(r))
+            .cloned()
+            .collect();
+        for rel in rels {
+            if fails.failed(&rel) || !self.held(&rel, sides, held) {
+                continue;
+            }
+            let done = self.remove_one_held(cover, &rel, sides, held, report);
+            fails.file(&rel, done)?;
+        }
+        Ok(())
+    }
+
+    fn remove_one_held(
+        &self,
+        cover: &Coverage,
+        rel: &Path,
+        sides: &mut Sides,
+        held: &mut Held,
+        report: &mut Report,
+    ) -> crate::Result<()> {
+        let sh = self.shared.as_ref();
+        let safe = self.the_safe();
+        let Some(folder) = rel.parent() else {
+            return Ok(());
+        };
+        let heads = head::in_folder(&sides.here, folder);
+        let mut both = |bytes: &[u8]| {
+            held.here(self, folder, &heads)
+                .is_some_and(|l| head::holds(l, rel, bytes))
+                && held
+                    .there(self, folder, &heads)
+                    .is_some_and(|l| head::holds(l, rel, bytes))
+        };
+        if sides.there.contains_key(rel) {
+            if !sh.can_remove() || safe.attic().join(rel).exists() {
+                return Ok(());
+            }
+            let gone = || sh.reachable().is_ok() && !sh.exists(rel);
+            let bytes = match sh.read(rel) {
+                Ok(b) => b,
+                Err(_) if gone() => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            if !both(&bytes) {
+                return Ok(());
+            }
+            safe.keep(rel, &bytes)?;
+            match sh.remove(rel) {
+                Ok(()) => {}
+                Err(_) if gone() => return Ok(()),
+                Err(e) => return Err(e),
+            }
+            sides.there.remove(rel);
+            safe.trace(&[
+                Trace::new(&self.via, "removed_there", &files::rel_text(rel))
+                    .bytes(&bytes)
+                    .note("heads"),
+            ]);
+            report.removed_there.push(rel.to_path_buf());
+        }
+        let own = self.is_own(rel);
+        if own && !cover.listed(rel, sides.here.get(rel).copied().unwrap_or(0)) {
+            return Ok(());
+        }
+        let bytes = read(&self.data.join(rel))?;
+        let packed = || {
+            cover
+                .holding(rel, &bytes)
+                .into_iter()
+                .any(|p| read(&self.data.join(p)).is_ok_and(|b| pack::verify(&b).is_some()))
+        };
+        if (own && !packed()) || !both(&bytes) {
+            return Ok(());
+        }
+        safe.keep(rel, &bytes)?;
+        let _own = self.guard(rel)?;
+        if std::fs::remove_file(self.data.join(rel)).is_err() {
+            return Ok(());
+        }
+        sides.here.remove(rel);
+        safe.trace(&[Trace::new(&self.via, "removed", &files::rel_text(rel))
+            .bytes(&bytes)
+            .note("heads")]);
+        report.removed.push(rel.to_path_buf());
+        Ok(())
     }
 
     /// One row of the table of §6, for the file `rel` whose lengths here and
@@ -659,8 +985,18 @@ impl Mirror {
         self.reachable()?;
         let here = files::files(&self.data, None);
         let there = self.shared.files().map_err(|e| self.text(&e))?;
+        let sides = Sides { here, there };
+        let mut held = Held::default();
+        // What the heads carry is not missing there (§21).
+        let only_here = sides
+            .here
+            .keys()
+            .filter(|k| !sides.there.contains_key(*k))
+            .filter(|k| !(self.heads && self.held(k, &sides, &mut held)))
+            .count();
+        let Sides { here, there } = sides;
         Ok(Compare {
-            only_here: here.keys().filter(|k| !there.contains_key(*k)).count(),
+            only_here,
             only_there: there.keys().filter(|k| !here.contains_key(*k)).count(),
             differ: here
                 .iter()

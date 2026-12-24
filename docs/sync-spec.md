@@ -41,13 +41,13 @@ The words MUST, MUST NOT, SHOULD and MAY are used in their RFC 2119 sense.
 | **Dumb transport** | The shared folder only needs to copy files. No locks, no atomic multi-file operations, no server. |
 | **Visible** | A failing sync is shown to the user, never silent, never blocking. |
 | **Traceable** | Every file a sync copies, keeps twice or removes is written down on the device, with its length and hash (§20). |
-| **Scalable** | Loading and syncing do not grow with the number of writes ever made (§18 packs, §19 cache). |
+| **Scalable** | Loading and syncing do not grow with the number of writes ever made (§18 packs, §19 cache, §21 heads). |
 
 Non-goals: real-time sharing (seconds to minutes are fine), deleting data,
 sharing per-device state (settings, tokens, locks).
 
-**No bad sync can lose everything.** The only removal there is (§18) is of a
-file whose exact bytes a pack holds, once that pack is verified — whole, and
+**No bad sync can lose everything.** The only removal there is (§18; §21 for
+what the heads hold) is of a file whose exact bytes a pack holds, once that pack is verified — whole, and
 every file it lists found in it byte for byte — on *both* sides, and after
 the file is kept, checked, in the device's attic (§20). So an event that ever
 reached a device stays on it, in a file, a verified pack or the attic.
@@ -637,6 +637,87 @@ In the device's local folder (never shared):
 
 An app SHOULD let the user see the trace and restore the attic (a command, a
 check).
+
+## 21. Heads: a few shared files that grow
+
+One file per write is safe, but a sync app handles many small new files
+badly: they come late, one by one, and a provider's listing may not show them
+for a while. A device MAY therefore share its events through **heads**, and
+keep its small files and packs to itself. (Optional: `Mirror::heads(true)`.
+Every client MUST read heads; a tolerant reader (§3) already does.)
+
+### Format
+
+`journal/<device>/head-<n>.jsonl` — `<n>` a number of at least 4 digits, from
+`0001`. Plain event lines, no manifest: every whole line of the device's own
+files (a pack: of its body), each once, in the order met. Any other name
+(`head-0001~<hash>.jsonl`, `head-0001 (1).jsonl`) is a plain file.
+
+- **One writer**: only its device adds to a head. It **only grows**; it is
+  never started again.
+- Once a head would pass **512 KiB** the next number starts, so a write never
+  sends more than that again.
+- Lines that are not JSON are left out (the file holding them is then not
+  held, and travels as before).
+- `last_seq` (§5) reads the events of the device's heads.
+
+A plain file or a pack is **held** when it ends with a line end and each of
+its lines is in the heads of its folder.
+
+### The sync, before the other files
+
+For each head on either side (instead of the table of §6):
+
+| Case | Another device's head | This device's own |
+|---|---|---|
+| only there | pulled | pulled |
+| only here | pushed (repair) | pushed |
+| there extends ours | pulled | pulled |
+| ours extends there | pushed, unless changed < 30 s ago (**waiting**) | pushed at once |
+| contents differ | theirs taken; ours kept beside (`~<hash>`, **diverged**) if it has a line theirs lacks | theirs, then our lines it lacks |
+
+- The device then adds to its heads the lines of its own files they lack,
+  under its journal lock, and pushes them. It does not when one of its heads
+  could not be read in this sync.
+- A store whose listing may give an old length (a cloud provider's document
+  tree: `stale_lengths`) gets each other device's **last** head read at every
+  sync, whatever its length.
+- A file here only is **not pushed** when it is held and every head of its
+  folder has the same length on both sides. Otherwise it travels as in §6: a
+  head that cannot be written never keeps an event from being shared.
+
+### Filing away what the heads hold
+
+With heads on, after §18, for each held file — its lines looked for again in
+the heads read now **on both sides**, and the file kept in the attic first
+(§20):
+
+- it is removed from the shared side, **once per device**: a file already in
+  this device's attic was put back by a device that needs it (an older
+  version), and is left alone;
+- once gone there, it is removed here — but this device's **own** files are
+  its detail: they go only when a verified pack here holds them (§18).
+
+A store that cannot remove keeps its files, there and here.
+
+### Limits
+
+- A cloud API (§17) has no update: heads are left out of it. A device MUST NOT
+  use heads on a journal that is also shared through one: events known here
+  only by another device's head would not reach it.
+- Two contents of the same length are not told apart (as in §6).
+
+### Tests
+
+1. Many writes make one shared file; the small ones stay on their device; the other device reads everything; one more sync does nothing and reads nothing.
+2. Small files and packs already shared are filed away; own ones here once packed.
+3. A full head is never written again.
+4. A reinstalled device goes on with its `seq` and its heads, even if it wrote before seeing them.
+5. A head cut, deleted or overwritten on the shared side is repaired, by any device.
+6. An older version and a new one do not fight: each file is removed once.
+7. A listing with old lengths hides no event.
+8. A cloud API neither gets nor gives heads.
+9. Random writes, syncs, packs, reinstalls and faults, one device of an older version among them: no event readable on a device goes away, and all of them end everywhere.
 
 ## Appendix: the other variant (mutable snapshot)
 

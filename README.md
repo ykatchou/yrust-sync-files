@@ -32,6 +32,9 @@ in all three repositories (`just spec-sync`, `just spec-check`).
 - **Loading stays fast**: past days go into packs — one a day, then one a
   month once the month has been over for 30 days — so the number of files
   stops growing, and a local read cache spares opening each one.
+- **Few files to sync, if the app wants** (`Mirror::heads(true)`): a device's
+  events go through one or a few files that only grow, instead of one per
+  write, which sync apps handle badly. The small files stay on the device.
 - **One bad file does not stop the rest**: a file that cannot be read or
   written is skipped, the others still travel, and the sync is reported
   failed until that file gets through (three failures in a row stop a sync:
@@ -60,7 +63,7 @@ in all three repositories (`just spec-sync`, `just spec-check`).
 
 ```toml
 [dependencies]
-yrust-sync-files = { git = "https://github.com/ykatchou/yrust-sync-files", tag = "v0.1.0" }
+yrust-sync-files = { git = "https://github.com/ykatchou/yrust-sync-files", tag = "v0.2.0" }
 # or, next to the app's checkout:
 yrust-sync-files = { path = "../yrust-sync-files.git" }
 ```
@@ -84,6 +87,9 @@ let status = mirror.status();  // last sync, last error, counts, diverged files
   without a status, which makes it cheap enough before a write in a GUI.
 - `try_sync()` skips when another process of this device is already syncing.
 - `compare()` counts the differences without copying.
+- `heads(true)` shares this device's events through its heads (spec §21).
+  Off by default: the other devices read heads whatever their setting. Not
+  for a journal that also goes through a cloud API.
 - The attic and the trace go into the state folder (`safe(Safe::new(dir))`
   to put them elsewhere); `via("…")` names this sync in the trace.
 
@@ -98,7 +104,8 @@ dialog.
 Implement `Shared` (`describe`, `reachable`, `files`, `read`, `write`,
 `exists`, `fresh`, and — to let covered files go — `remove` with
 `can_remove` returning `true`; without them they stay) and pass it to
-`Mirror::with_shared(Arc::new(store), data)`.
+`Mirror::with_shared(Arc::new(store), data)`. Return `true` from
+`stale_lengths` when the store's listing may be behind (a cloud provider).
 
 ### Through a cloud API
 
@@ -133,7 +140,7 @@ named by the crate); what an event means stays the app's.
 ```bash
 just              # the recipes
 just test         # every test (cargo test)
-just t mirror     # one test file: files, lock, folder, error, journal, pack, mirror, remote, chaos
+just t mirror     # one test file: files, lock, folder, error, journal, pack, mirror, head, remote, chaos
 just chaos        # long random scenarios, in release (200 seeds × 300 steps)
 just chaos-seed 17
 just lint         # clippy -D warnings
@@ -155,6 +162,7 @@ inject faults, and a seeded random generator):
 | `journal.rs` | batches and `seq`, device ids, the tolerant reader, the signature, the read cache, concurrent readers and writers |
 | `pack.rs` | packs built and verified, one per past day then one per month (made once), covered files removed only once the pack is verified on both sides, a pack covering its own folder only, checks remembered, the attic and its restore, the trace, packs through a cloud API |
 | `mirror.rs` | meeting and converging, idempotence, a missing folder, repairs, fresh and longer copies, diverging contents, pull and pull_own, the journal lock, status, concurrency, store faults (unreachable, offline, refused or cut writes), a file that fails skipped while the others travel |
+| `head.rs` | heads: one shared file for many writes, migration, rolling, reinstall, repairs, an older version beside a new one, old lengths in a listing, random scenarios |
 | `remote.rs` | ids compared once, incremental listing and daily full listing, wiped or trashed files, diverging contents, unsafe names, empty remote files, failed or short uploads, downloads cut short, a file that fails skipped, state round trip |
 | `chaos.rs` | seeded random scenarios through a folder, a faulty store and a faulty cloud: invariants checked after every step, then convergence |
 
@@ -166,8 +174,7 @@ files. A failure names its seed: `just chaos-seed <seed>` replays it.
 400 steps every week.
 
 A change to the behaviour goes first to `docs/sync-spec.md` (then
-`just spec-sync`), and then to the Dart port in yvino
-(`mobile/lib/core/mirror.dart`, `remote.dart`).
+`just spec-sync`); the apps get it by updating the crate.
 
 ### Known limits
 
