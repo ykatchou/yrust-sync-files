@@ -435,6 +435,36 @@ fn a_listing_that_hides_a_new_head_is_said() {
     assert!(mb.status().hidden.is_empty());
 }
 
+/// A provider still listing a device's small files, from before its first
+/// head: nothing known of it says that something is missing.
+#[test]
+fn a_listing_from_before_the_first_head_is_said() {
+    let root = tmp("head_hidden_first");
+    let mem = Arc::new(Mem::default());
+    let at = |days: u64| chrono::Utc::now() - chrono::Days::new(days);
+    let small = |dev: &str, days| sync_files::journal::batch_rel(dev, at(days), 1);
+    let (new, old) = (small("mac", 3), small("retired", 90));
+    mem.set(&new, format!("{}\n", line("mac", 1, 5)).as_bytes());
+    mem.set(&old, format!("{}\n", line("retired", 1, 5)).as_bytes());
+    let b = root.join("b");
+    let phone = |heads| {
+        Mirror::with_shared(Arc::new(Stale(mem.clone(), Default::default())), &b)
+            .own(Own::new("b", &b, "journal.lock"))
+            .heads(heads)
+    };
+    assert!(phone(false).sync().unwrap().hidden.is_empty());
+    let month = at(3).format("%Y%m").to_string().parse().unwrap();
+    let head = head_rel("mac", month);
+    let r = phone(true).sync().unwrap();
+    assert_eq!(r.hidden, vec![head.clone()], "not the retired one");
+    assert_eq!(ids(&b).len(), 2, "what is listed is taken all the same");
+    // The provider catches up.
+    for h in [head.clone(), head_rel("mac", next_month(month))] {
+        mem.set(&shared_rel(&h), &compress(b"", 0).unwrap());
+    }
+    assert!(phone(true).sync().unwrap().hidden.is_empty());
+}
+
 #[test]
 fn a_sync_with_nothing_new_reads_nothing_there() {
     let root = tmp("head_idle");

@@ -702,6 +702,9 @@ For each head on either side (instead of the table of §6), on the
 - On such a store, when the last head known of another device has no next
   one, the listing is old: it is reported (**hidden**), and a client SHOULD
   tell the user to open the folder in the provider's app.
+- So is, on such a store and with heads on, another device without any head,
+  here nor listed, whose listed small files are less than 60 days old: the
+  listing is from before its first head (it still shares what is listed).
 - A file here only is **not pushed** when it is held and every head of its
   folder is in step. Otherwise it travels as in §6: a head that cannot be
   written never keeps an event from being shared.

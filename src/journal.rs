@@ -87,7 +87,7 @@ fn month_end(day: chrono::NaiveDate) -> chrono::NaiveDate {
 }
 
 /// The UTC day a journal file's name starts with (`YYYYMMDDT…`).
-fn day_of(rel: &str) -> Option<chrono::NaiveDate> {
+pub(crate) fn day_of(rel: &str) -> Option<chrono::NaiveDate> {
     let name = rel.rsplit('/').next()?;
     chrono::NaiveDate::parse_from_str(name.get(..8)?, "%Y%m%d").ok()
 }

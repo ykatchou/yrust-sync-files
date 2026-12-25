@@ -24,7 +24,7 @@ use crate::lock::DirLock;
 use crate::pack::{self, Check, Coverage};
 use crate::safe::{Safe, Trace};
 use crate::shared::{FsShared, Shared};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -177,6 +177,8 @@ type Messages = Arc<dyn Fn(&Error) -> String + Send + Sync>;
 
 /// The heads last seen the same on both sides (in the state folder).
 const SEEN: &str = "sync-heads.json";
+/// How long a device without any head is thought to be only not listed yet (§21).
+const RECENT_DAYS: u64 = 60;
 
 /// The journal files of each side of a sync: relative path → length.
 struct Sides {
@@ -712,6 +714,31 @@ impl Mirror {
             let next = head::head_rel(&device, head::next_month(month));
             if !sides.heads.contains_key(&next) {
                 report.hidden.push(next);
+            }
+        }
+        // No head at all, here nor listed, of a device that wrote lately:
+        // the listing is from before it had any (the devices of a journal
+        // share the same way, so it has some). A device long gone, or never
+        // updated, is not told about for ever.
+        if !self.heads {
+            return;
+        }
+        let mut wrote: BTreeMap<&Path, chrono::NaiveDate> = BTreeMap::new();
+        for rel in sides.there.keys().filter(|r| !self.is_own(r)) {
+            let folder = rel.parent().unwrap_or(rel);
+            let day = crate::journal::day_of(&files::rel_text(rel));
+            if let Some(day) = day {
+                let last = wrote.entry(folder).or_insert(day);
+                *last = day.max(*last);
+            }
+        }
+        let since = Utc::now().date_naive() - chrono::Days::new(RECENT_DAYS);
+        for (folder, day) in wrote {
+            let known = |heads: &BTreeMap<PathBuf, u64>| !head::in_folder(heads, folder).is_empty();
+            if day >= since && !known(&sides.here) && !known(&sides.heads) {
+                let device = folder.file_name().unwrap_or_default().to_string_lossy();
+                let month = day.year() as u32 * 100 + day.month();
+                report.hidden.push(head::head_rel(&device, month));
             }
         }
     }
