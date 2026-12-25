@@ -14,8 +14,8 @@ three routes:
   the provider itself — HTTP, sign-in — belongs to the app).
 
 The whole mechanism is written down for any language in
-[docs/sync-spec.md](docs/sync-spec.md). yvino (wine cellar, with a Dart port
-on Android) and ykanban (kanban board) use it, and the spec file is the same
+[docs/sync-spec.md](docs/sync-spec.md). yvino (wine cellar) and
+ykanban (kanban board) use it, and the spec file is the same
 in all three repositories (`just spec-sync`, `just spec-check`).
 
 ## Guarantees

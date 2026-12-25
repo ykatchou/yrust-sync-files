@@ -187,7 +187,7 @@ pub fn beside(p: &Path, content: &[u8]) -> PathBuf {
     p.with_file_name(format!("{stem}~{}.jsonl", short_hash(content)))
 }
 
-/// FNV-1a 64, low 32 bits in hex: every implementation (Rust, Dart…) names a
+/// FNV-1a 64, low 32 bits in hex: every implementation (any language) names a
 /// kept copy alike. `short_hash(b"a") == "8601ec8c"`.
 pub fn short_hash(bytes: &[u8]) -> String {
     format!("{:08x}", fnv64(bytes) & 0xffff_ffff)

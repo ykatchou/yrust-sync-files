@@ -21,7 +21,7 @@ its texts, what follows a sync.
 
 | App | Sections | Code |
 |---|---|---|
-| yvino (wine cellar) | §1–17 (§10's document tree on Android) | Rust: `src/mirror.rs`, `src/cloud.rs` (over the crate), `src/google.rs` (the Google Drive `Remote`); Dart (port): `mobile/lib/core/mirror.dart` (`Shared`, `FsShared`), `mobile/lib/app/tree.dart` + `MainActivity.kt` (document tree), `mobile/lib/core/remote.dart`, `mobile/lib/app/google_drive.dart` |
+| yvino (wine cellar) | §1–21 (§10's document tree on Android) | Rust: `core/src/mirror.rs`, `core/src/cloud.rs` (over the crate), `core/src/google.rs` (the Google Drive `Remote`); `mobile/src-tauri/src/tree.rs` + `StoragePlugin.kt` (document tree, a `Shared`) |
 | ykanban (kanban board) | §1–16 (§10's document tree on Android) | Rust: `core/src/mirror.rs` (over the crate), `core/src/journal.rs`; `mobile/src-tauri/src/tree.rs` + `StoragePlugin.kt` (document tree, a `Shared`) |
 
 The data format each app carries is in its [journal-format.md](journal-format.md).
@@ -314,8 +314,8 @@ folder) — of which a folder of the file system is one implementation and the
 document tree another; the algorithm of §6 does not know which. Only plain
 `journal/…` paths are sent to the provider. A provider that appends an
 extension to a created file's name gets it renamed back. Every provider call
-runs off the UI thread. Implementations: ykanban (`mobile/src-tauri/src/tree.rs`,
-`StoragePlugin.kt`), yvino (`mobile/lib/app/tree.dart`, `MainActivity.kt`).
+runs off the UI thread. Implementations: ykanban and yvino
+(`mobile/src-tauri/src/tree.rs`, `StoragePlugin.kt`).
 
 The usual setup, then: each computer points at the folder that Google Drive for
 desktop keeps (`~/Library/CloudStorage/GoogleDrive-…/My Drive/<app>`), the phone
